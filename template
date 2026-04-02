@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""template — substitute {{VAR}} placeholders in files from env vars or --set flags."""
+import sys, os, re, argparse
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"
+
+# Supports: {{VAR}}, {{ VAR }}, ${VAR}, $VAR (optional)
+PATTERN = re.compile(r'\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}')
+
+def substitute(text, variables, strict=False, record=None):
+    missing = set()
+    def replace(m):
+        key = m.group(1)
+        if key in variables:
+            if record is not None: record.add(key)
+            return variables[key]
+        missing.add(key)
+        return m.group(0)  # leave unchanged
+    result = PATTERN.sub(replace, text)
+    return result, missing
+
+def main():
+    p = argparse.ArgumentParser(
+        description="template — substitute {{VAR}} placeholders in files",
+        epilog="Examples:\n  template deploy.yaml\n  template --set HOST=prod nginx.conf.tpl\n  VERSION=1.2 template Dockerfile.tpl\n  template --strict --check config.tpl")
+    p.add_argument("files",         nargs="*", default=["-"],
+                   help="template files (default: stdin)")
+    p.add_argument("--set","-s",    action="append", default=[],
+                   help="set a variable: KEY=VALUE (repeatable, overrides env)")
+    p.add_argument("--env-only",    action="store_true",
+                   help="only use explicit env vars, not the full environment")
+    p.add_argument("--prefix",      default="",
+                   help="only use env vars with this prefix (stripped from name)")
+    p.add_argument("--strict",      action="store_true",
+                   help="exit 1 if any placeholder is unresolved")
+    p.add_argument("--check","-c",  action="store_true",
+                   help="list all placeholders found without substituting")
+    p.add_argument("--list-vars",   action="store_true",
+                   help="list all available variables and exit")
+    p.add_argument("--output","-o", default=None,
+                   help="write output to file instead of stdout")
+    p.add_argument("--in-place","-i", action="store_true",
+                   help="edit files in place (requires file arguments)")
+    args = p.parse_args()
+
+    # Build variable map
+    if args.env_only:
+        variables = {}
+    else:
+        variables = dict(os.environ)
+
+    # Strip prefix if requested
+    if args.prefix:
+        prefix_vars = {k[len(args.prefix):]: v
+                       for k, v in os.environ.items()
+                       if k.startswith(args.prefix)}
+        variables.update(prefix_vars)
+
+    # Apply --set overrides
+    for kv in args.set:
+        if "=" not in kv:
+            print(f"template: --set requires KEY=VALUE, got: {kv!r}", file=sys.stderr)
+            sys.exit(1)
+        k, _, v = kv.partition("=")
+        variables[k.strip()] = v
+
+    if args.list_vars:
+        print(f"{BOLD}Available variables ({len(variables)}){RESET}")
+        for k in sorted(variables):
+            v = variables[k]
+            print(f"  {k}={v[:80]}{'…' if len(v)>80 else ''}")
+        return
+
+    any_missing = False
+
+    for fpath in args.files:
+        try:
+            src = sys.stdin if fpath == "-" else open(fpath)
+            text = src.read()
+            if fpath != "-": src.close()
+        except FileNotFoundError:
+            print(f"template: not found: {fpath}", file=sys.stderr); sys.exit(1)
+
+        if args.check:
+            found = sorted(set(PATTERN.findall(text)))
+            print(f"{DIM}{fpath}:{RESET}")
+            for name in found:
+                status = f"{GREEN}✔{RESET}" if name in variables else f"{RED}✘ missing{RESET}"
+                print(f"  {{{{{name}}}}}  {status}")
+            continue
+
+        used = set()
+        result, missing = substitute(text, variables, args.strict, used)
+
+        if missing:
+            any_missing = True
+            for m in sorted(missing):
+                print(f"{YELLOW}template: unresolved: {{{{{m}}}}} in {fpath}{RESET}",
+                      file=sys.stderr)
+            if args.strict:
+                sys.exit(1)
+
+        if args.in_place and fpath != "-":
+            with open(fpath, "w") as f:
+                f.write(result)
+            print(f"{GREEN}✔{RESET}  {fpath}  ({len(used)} vars substituted)",
+                  file=sys.stderr)
+        elif args.output:
+            with open(args.output, "w") as f:
+                f.write(result)
+        else:
+            sys.stdout.write(result)
+
+    if any_missing and args.strict:
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()

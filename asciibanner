@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""asciibanner — render text as large block letters. No figlet required."""
+import sys, argparse, shutil
+
+RESET="\033[0m"; BOLD="\033[1m"
+
+# 5×7 pixel bitmap font (each char is a list of 7 strings, 5 wide)
+# Encoded as bitmask rows: 1=filled, 0=space
+FONT_BLOCK = {
+' ': ["     "] * 7,
+'A': ["  █  ","  █  "," █ █ "," █ █ ","█████","█   █","█   █"],
+'B': ["████ ","█   █","█   █","████ ","█   █","█   █","████ "],
+'C': [" ████","█    ","█    ","█    ","█    ","█    "," ████"],
+'D': ["████ ","█   █","█   █","█   █","█   █","█   █","████ "],
+'E': ["█████","█    ","█    ","████ ","█    ","█    ","█████"],
+'F': ["█████","█    ","█    ","████ ","█    ","█    ","█    "],
+'G': [" ████","█    ","█    ","█  ██","█   █","█   █"," ████"],
+'H': ["█   █","█   █","█   █","█████","█   █","█   █","█   █"],
+'I': ["█████","  █  ","  █  ","  █  ","  █  ","  █  ","█████"],
+'J': ["  ███","   █ ","   █ ","   █ ","█  █ ","█  █ "," ██  "],
+'K': ["█   █","█  █ ","█ █  ","██   ","█ █  ","█  █ ","█   █"],
+'L': ["█    ","█    ","█    ","█    ","█    ","█    ","█████"],
+'M': ["█   █","██ ██","█ █ █","█ █ █","█   █","█   █","█   █"],
+'N': ["█   █","██  █","██  █","█ █ █","█  ██","█  ██","█   █"],
+'O': [" ███ ","█   █","█   █","█   █","█   █","█   █"," ███ "],
+'P': ["████ ","█   █","█   █","████ ","█    ","█    ","█    "],
+'Q': [" ███ ","█   █","█   █","█   █","█ █ █","█  ██"," ████"],
+'R': ["████ ","█   █","█   █","████ ","█ █  ","█  █ ","█   █"],
+'S': [" ████","█    ","█    "," ███ ","    █","    █","████ "],
+'T': ["█████","  █  ","  █  ","  █  ","  █  ","  █  ","  █  "],
+'U': ["█   █","█   █","█   █","█   █","█   █","█   █"," ███ "],
+'V': ["█   █","█   █","█   █","█   █"," █ █ "," █ █ ","  █  "],
+'W': ["█   █","█   █","█   █","█ █ █","█ █ █","██ ██","█   █"],
+'X': ["█   █"," █ █ "," █ █ ","  █  "," █ █ "," █ █ ","█   █"],
+'Y': ["█   █","█   █"," █ █ ","  █  ","  █  ","  █  ","  █  "],
+'Z': ["█████","    █","   █ ","  █  "," █   ","█    ","█████"],
+'0': [" ███ ","█   █","█  ██","█ █ █","██  █","█   █"," ███ "],
+'1': ["  █  "," ██  ","  █  ","  █  ","  █  ","  █  ","█████"],
+'2': [" ███ ","█   █","    █","   █ ","  █  "," █   ","█████"],
+'3': ["█████","   █ ","   █ "," ███ ","    █","    █","████ "],
+'4': ["   █ ","  ██ "," █ █ ","█  █ ","█████","   █ ","   █ "],
+'5': ["█████","█    ","█    ","████ ","    █","    █","████ "],
+'6': [" ████","█    ","█    ","████ ","█   █","█   █"," ███ "],
+'7': ["█████","    █","   █ ","  █  "," █   ","█    ","█    "],
+'8': [" ███ ","█   █","█   █"," ███ ","█   █","█   █"," ███ "],
+'9': [" ███ ","█   █","█   █"," ████","    █","    █"," ███ "],
+'!': ["  █  ","  █  ","  █  ","  █  ","  █  ","     ","  █  "],
+'?': [" ███ ","█   █","    █","   █ ","  █  ","     ","  █  "],
+'.': ["     ","     ","     ","     ","     ","     ","  █  "],
+',': ["     ","     ","     ","     ","     ","  █  "," █   "],
+':': ["     ","  █  ","     ","     ","     ","  █  ","     "],
+'-': ["     ","     ","     ","█████","     ","     ","     "],
+'_': ["     ","     ","     ","     ","     ","     ","█████"],
+'/': ["    █","   █ ","  █  "," █   ","█    ","     ","     "],
+'+': ["     ","  █  ","  █  ","█████","  █  ","  █  ","     "],
+'=': ["     ","     ","█████","     ","█████","     ","     "],
+'@': [" ███ ","█   █","█ ███","█ █ █","█ ███","█    "," ███ "],
+'#': ["     "," █ █ ","█████"," █ █ ","█████"," █ █ ","     "],
+'*': ["     "," █ █ ","  █  ","█████","  █  "," █ █ ","     "],
+'(': ["   █ ","  █  "," █   ","█    "," █   ","  █  ","   █ "],
+')': ["█    "," █   ","  █  ","   █ ","  █  "," █   ","█    "],
+}
+
+FONT_THIN = {k: [r.replace("█","▓") for r in v] for k, v in FONT_BLOCK.items()}
+FONT_OUTLINE = {k: [r.replace("█","░") for r in v] for k, v in FONT_BLOCK.items()}
+
+COLOURS = {
+    "red":    "\033[31m","green": "\033[32m","yellow":"\033[33m",
+    "blue":   "\033[34m","magenta":"\033[35m","cyan":"\033[36m",
+    "white":  "\033[37m","bold":  "\033[1m", "dim":  "\033[2m",
+    "none":   "",
+}
+
+def render(text, font, colour_code, char_spacing=1, line_spacing=1):
+    text = text.upper()
+    char_h = 7
+    rows = [""] * char_h
+
+    for i, ch in enumerate(text):
+        glyph = font.get(ch, font.get(' '))
+        for r in range(char_h):
+            rows[r] += glyph[r]
+            if i < len(text) - 1:
+                rows[r] += " " * char_spacing
+
+    lines = []
+    for row in rows:
+        lines.append(f"{colour_code}{row}{RESET}")
+    return "\n".join(lines)
+
+def main():
+    p = argparse.ArgumentParser(description="asciibanner — big block letter text renderer")
+    p.add_argument("text",               nargs="+", help="text to render")
+    p.add_argument("--font", "-f",       default="block",
+                   choices=["block","thin","outline"], help="font style (default: block)")
+    p.add_argument("--colour","-c",      default="none",
+                   choices=list(COLOURS.keys()), help="text colour")
+    p.add_argument("--spacing","-s",     type=int, default=1,
+                   help="character spacing (default 1)")
+    p.add_argument("--center",           action="store_true",
+                   help="centre-align in terminal")
+    p.add_argument("--padding","-p",     type=int, default=0,
+                   help="blank lines above and below (default 0)")
+    p.add_argument("--border","-b",      action="store_true",
+                   help="add a simple border")
+    args = p.parse_args()
+
+    text = " ".join(args.text)
+
+    fonts = {"block": FONT_BLOCK, "thin": FONT_THIN, "outline": FONT_OUTLINE}
+    font  = fonts[args.font]
+    col   = COLOURS.get(args.colour, "")
+
+    rendered = render(text, font, col, args.spacing)
+    rlines   = rendered.splitlines()
+
+    # Strip ANSI for width calculation
+    plain_w = max(len(re.sub(r'\033\[[^m]*m','', l)) for l in rlines)
+    cols    = shutil.get_terminal_size().columns
+
+    if args.border:
+        border_col = COLOURS.get("dim","")
+        top = f"{border_col}┌{'─'*(plain_w+2)}┐{RESET}"
+        bot = f"{border_col}└{'─'*(plain_w+2)}┘{RESET}"
+        rlines = ([top] +
+                  [f"{border_col}│{RESET} {l} {border_col}│{RESET}" for l in rlines] +
+                  [bot])
+        plain_w += 4
+
+    if args.center and plain_w < cols:
+        pad = " " * ((cols - plain_w) // 2)
+        rlines = [pad + l for l in rlines]
+
+    print("\n" * args.padding, end="")
+    for line in rlines:
+        print(line)
+    print("\n" * args.padding, end="")
+
+if __name__ == "__main__":
+    import re
+    main()

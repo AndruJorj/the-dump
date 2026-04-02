@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""csvpeek — inspect CSV files at a glance. No pandas required."""
+import csv, sys, os, io, shutil, argparse, collections
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"; ITALIC="\033[3m"
+CYAN="\033[36m"; GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"
+BLUE="\033[34m"; MAGENTA="\033[35m"
+
+def sniff_type(values):
+    """Guess the dominant type of a column's values."""
+    non_empty = [v for v in values if v.strip()]
+    if not non_empty: return "empty"
+    ints = floats = bools = 0
+    BOOLS = {"true","false","yes","no","1","0","t","f","y","n"}
+    for v in non_empty:
+        vl = v.strip().lower()
+        if vl in BOOLS: bools += 1
+        try: int(v.strip()); ints += 1; continue
+        except ValueError: pass
+        try: float(v.strip()); floats += 1; continue
+        except ValueError: pass
+    ratio = lambda n: n / len(non_empty)
+    if ratio(bools) > 0.8:  return "bool"
+    if ratio(ints)  > 0.8:  return "int"
+    if ratio(floats)> 0.8:  return "float"
+    return "str"
+
+TYPE_COLOUR = {"int": CYAN, "float": BLUE, "str": RESET, "bool": GREEN,
+               "empty": DIM, "?": DIM}
+
+def fmt_val(v, max_w):
+    v = v.replace("\n", "↵").replace("\t", "→")
+    if len(v) > max_w: v = v[:max_w-1] + "…"
+    return v
+
+def render_table(headers, rows, col_types, col_widths, show_types):
+    lines = []
+    # Header
+    parts = []
+    for i, h in enumerate(headers):
+        col = TYPE_COLOUR.get(col_types[i], RESET)
+        cell = h[:col_widths[i]].ljust(col_widths[i])
+        parts.append(f"{col}{BOLD}{cell}{RESET}")
+    lines.append("  " + "  ".join(parts))
+
+    if show_types:
+        parts2 = []
+        for i, ct in enumerate(col_types):
+            col = TYPE_COLOUR.get(ct, RESET)
+            cell = ct[:col_widths[i]].ljust(col_widths[i])
+            parts2.append(f"{col}{ITALIC}{cell}{RESET}")
+        lines.append("  " + "  ".join(parts2))
+
+    sep = "  ".join("─" * w for w in col_widths)
+    lines.append(f"  {DIM}{sep}{RESET}")
+
+    for row in rows:
+        parts = []
+        for i, val in enumerate(row):
+            col = TYPE_COLOUR.get(col_types[i], RESET) if val.strip() else DIM
+            cell = fmt_val(val, col_widths[i]).ljust(col_widths[i])
+            parts.append(f"{col}{cell}{RESET}")
+        lines.append("  " + "  ".join(parts))
+    return "\n".join(lines)
+
+def main():
+    p = argparse.ArgumentParser(description="csvpeek — inspect CSV files at a glance")
+    p.add_argument("file",              help="CSV file path (or - for stdin)")
+    p.add_argument("-n","--rows",       type=int, default=10, help="rows to preview (default 10)")
+    p.add_argument("-d","--delimiter",  default=None,          help="field delimiter (auto-detect)")
+    p.add_argument("--no-types",        action="store_true",   help="hide type row")
+    p.add_argument("--stats","-s",      action="store_true",   help="show per-column stats")
+    p.add_argument("--col","-c",        default=None,          help="show only this column name")
+    p.add_argument("--wide","-w",       type=int, default=None,help="max column width (default auto)")
+    args = p.parse_args()
+
+    try:
+        src = sys.stdin if args.file == "-" else open(args.file, newline="", errors="replace")
+        raw = src.read()
+        if args.file != "-": src.close()
+    except FileNotFoundError:
+        print(f"csvpeek: file not found: {args.file}", file=sys.stderr); sys.exit(1)
+
+    # Sniff delimiter
+    delim = args.delimiter
+    if not delim:
+        sample = raw[:4096]
+        try:
+            dialect = csv.Sniffer().sniff(sample, delimiters=",\t|;")
+            delim = dialect.delimiter
+        except csv.Error:
+            delim = ","
+
+    reader = csv.reader(io.StringIO(raw), delimiter=delim)
+    try:
+        headers = next(reader)
+    except StopIteration:
+        print("csvpeek: empty file."); sys.exit(0)
+
+    all_rows = list(reader)
+    total    = len(all_rows)
+    preview  = all_rows[:args.rows]
+
+    # Filter column
+    if args.col:
+        if args.col not in headers:
+            print(f"csvpeek: column '{args.col}' not found. Columns: {', '.join(headers)}", file=sys.stderr)
+            sys.exit(1)
+        ci = headers.index(args.col)
+        headers = [headers[ci]]
+        all_rows = [[r[ci]] for r in all_rows if len(r) > ci]
+        preview  = all_rows[:args.rows]
+
+    # Sniff types from full data
+    col_types = []
+    for i in range(len(headers)):
+        vals = [r[i] for r in all_rows if len(r) > i]
+        col_types.append(sniff_type(vals))
+
+    # Column widths
+    term_w   = shutil.get_terminal_size().columns - 4
+    max_w    = args.wide or max(10, term_w // max(len(headers), 1) - 2)
+    col_widths = []
+    for i, h in enumerate(headers):
+        sample_vals = [r[i] for r in preview if len(r) > i]
+        content_w   = max((len(v) for v in sample_vals), default=0)
+        w = min(max(len(h), content_w, 4), max_w)
+        col_widths.append(w)
+
+    # Summary line
+    size_str = f"{os.path.getsize(args.file):,} bytes" if args.file != "-" else "stdin"
+    print(f"\n{BOLD}csvpeek{RESET}  {DIM}{args.file}{RESET}  "
+          f"{GREEN}{len(headers)} columns{RESET}  "
+          f"{CYAN}{total:,} rows{RESET}  "
+          f"{DIM}{size_str}  delimiter={repr(delim)}{RESET}\n")
+
+    print(render_table(headers, preview, col_types, col_widths, not args.no_types))
+
+    if total > args.rows:
+        print(f"\n  {DIM}… {total - args.rows:,} more rows not shown (use -n to increase){RESET}")
+
+    # Stats
+    if args.stats:
+        print(f"\n{BOLD}Column stats:{RESET}\n")
+        for i, h in enumerate(headers):
+            vals      = [r[i] for r in all_rows if len(r) > i]
+            non_empty = [v for v in vals if v.strip()]
+            empty_n   = len(vals) - len(non_empty)
+            col       = TYPE_COLOUR.get(col_types[i], RESET)
+            print(f"  {col}{BOLD}{h}{RESET}  {DIM}({col_types[i]}){RESET}")
+            print(f"    non-empty: {len(non_empty):,}  empty: {empty_n:,}")
+            if col_types[i] in ("int","float"):
+                try:
+                    nums = [float(v) for v in non_empty]
+                    print(f"    min={min(nums):.4g}  max={max(nums):.4g}  "
+                          f"mean={sum(nums)/len(nums):.4g}")
+                except Exception: pass
+            elif col_types[i] == "str":
+                counter = collections.Counter(non_empty)
+                top = counter.most_common(3)
+                tops = "  ".join(f'"{v}" ×{c}' for v,c in top)
+                uniq = len(counter)
+                print(f"    unique: {uniq:,}  top: {tops}")
+            print()
+
+    print()
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""linestat — show a progress bar while piping line-by-line data through a command."""
+import sys, os, time, shutil, signal, argparse, subprocess, threading
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"; CYAN="\033[36m"
+HIDE="\033[?25l"; SHOW="\033[?25h"
+
+def human(n):
+    for u in ("","K","M","G"):
+        if n < 1000: return f"{n:.0f}{u}"
+        n /= 1000
+    return f"{n:.1f}G"
+
+def eta_str(done, total, elapsed):
+    if done == 0 or total == 0: return "?"
+    rate = done / elapsed if elapsed > 0 else 0
+    remaining = total - done
+    secs = remaining / rate if rate > 0 else 0
+    if secs < 60:    return f"{secs:.0f}s"
+    if secs < 3600:  return f"{secs/60:.0f}m"
+    return f"{secs/3600:.1f}h"
+
+def draw(done, total, elapsed, rate, cols, prefix=""):
+    pct  = min(done / total * 100, 100) if total else 0
+    bar_w = max(10, cols - 55)
+    filled = int(bar_w * pct / 100)
+    col = GREEN if pct < 60 else (YELLOW if pct < 90 else RED)
+    bar = f"{col}{'█'*filled}{DIM}{'░'*(bar_w-filled)}{RESET}"
+
+    rate_str = f"{human(rate)}/s" if rate else "?"
+    eta      = eta_str(done, total, elapsed)
+    pct_str  = f"{pct:5.1f}%" if total else "     ?"
+
+    if total:
+        count_str = f"{human(done)}/{human(total)}"
+    else:
+        count_str = human(done)
+
+    line = (f"\r{prefix}[{bar}] {pct_str}  "
+            f"{CYAN}{count_str}{RESET}  "
+            f"{DIM}{rate_str}  eta {eta}  {elapsed:.0f}s{RESET}")
+    sys.stderr.write(line[:cols])
+    sys.stderr.flush()
+
+def main():
+    p = argparse.ArgumentParser(
+        description="linestat — progress bar for piped line-by-line operations",
+        epilog="""Examples:
+  cat huge.log | linestat --total 1000000 | grep ERROR
+  linestat --total $(wc -l < input.csv) < input.csv | process.py
+  linestat --cmd 'wc -l input.txt' < input.txt    (auto-count)
+  seq 1 100 | linestat | tail -5""")
+    p.add_argument("--total","-n",  type=int, default=None,
+                   help="expected total number of lines")
+    p.add_argument("--cmd",         default=None,
+                   help="run this command to get the total line count")
+    p.add_argument("--interval",    type=float, default=0.1,
+                   help="display refresh interval (default 0.1s)")
+    p.add_argument("--prefix",      default="",
+                   help="label shown before the bar")
+    p.add_argument("--bytes","-b",  action="store_true",
+                   help="count bytes instead of lines")
+    p.add_argument("--no-passthrough", action="store_true",
+                   help="don't pass stdin to stdout (just count)")
+    args = p.parse_args()
+
+    total = args.total
+
+    # Auto-count via --cmd
+    if args.cmd and total is None:
+        try:
+            out = subprocess.check_output(args.cmd, shell=True, text=True).strip()
+            total = int(out.split()[0])
+        except Exception:
+            total = None
+
+    signal.signal(signal.SIGINT,  lambda s,f: (sys.stderr.write(SHOW+"\n"), sys.exit(0)))
+    signal.signal(signal.SIGTERM, lambda s,f: (sys.stderr.write(SHOW+"\n"), sys.exit(0)))
+
+    sys.stderr.write(HIDE)
+
+    done     = 0
+    t_start  = time.monotonic()
+    t_last   = t_start
+    last_done= 0
+    rate     = 0.0
+
+    try:
+        for line in sys.stdin.buffer:
+            if not args.no_passthrough:
+                sys.stdout.buffer.write(line)
+                sys.stdout.buffer.flush()
+
+            if args.bytes:
+                done += len(line)
+            else:
+                done += 1
+
+            now = time.monotonic()
+            if now - t_last >= args.interval:
+                elapsed = now - t_start
+                dt = now - t_last
+                rate = (done - last_done) / dt if dt > 0 else rate
+                cols = shutil.get_terminal_size().columns
+                draw(done, total, elapsed, rate, cols, args.prefix)
+                t_last = now; last_done = done
+
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
+    finally:
+        elapsed = time.monotonic() - t_start
+        cols    = shutil.get_terminal_size().columns
+        rate    = done / elapsed if elapsed > 0 else 0
+        draw(done, total or done, elapsed, rate, cols, args.prefix)
+        unit = "bytes" if args.bytes else "lines"
+        sys.stderr.write(f"\n{BOLD}{human(done)}{RESET} {unit}  "
+                         f"{DIM}{elapsed:.1f}s  avg {human(rate)}/{unit[0]}ps{RESET}\n")
+        sys.stderr.write(SHOW)
+
+if __name__ == "__main__":
+    main()

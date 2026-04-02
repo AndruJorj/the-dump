@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# zenmode — toggle a "focus mode": silence notifications, dim screen, pause media.
+# State is stored in ~/.zenmode so it persists across invocations.
+
+STATE_FILE="${XDG_RUNTIME_DIR:-$HOME/.local/run}/zenmode.state"
+mkdir -p "$(dirname "$STATE_FILE")"
+
+RESET="\033[0m"; BOLD="\033[1m"
+GREEN="\033[32m"; YELLOW="\033[33m"; DIM="\033[2m"
+
+log() { echo -e "${DIM}zenmode: $*${RESET}"; }
+ok()  { echo -e "${GREEN}✔  $*${RESET}"; }
+warn(){ echo -e "${YELLOW}⚠  $*${RESET}"; }
+
+# ── Per-action helpers ─────────────────────────────────────────────────────
+
+dnd_on() {
+    # GNOME
+    if command -v gsettings &>/dev/null; then
+        gsettings set org.gnome.desktop.notifications show-banners false 2>/dev/null && \
+            log "GNOME notifications silenced."
+    fi
+    # dunst
+    if command -v dunstctl &>/dev/null; then
+        dunstctl set-paused true 2>/dev/null && log "dunst paused."
+    fi
+    # mako (Wayland)
+    if command -v makoctl &>/dev/null; then
+        makoctl set-mode do-not-disturb 2>/dev/null && log "mako DND on."
+    fi
+}
+
+dnd_off() {
+    if command -v gsettings &>/dev/null; then
+        gsettings set org.gnome.desktop.notifications show-banners true 2>/dev/null
+    fi
+    if command -v dunstctl &>/dev/null; then
+        dunstctl set-paused false 2>/dev/null
+    fi
+    if command -v makoctl &>/dev/null; then
+        makoctl set-mode default 2>/dev/null
+    fi
+}
+
+dim_on() {
+    if command -v brightnessctl &>/dev/null; then
+        # Save current and dim to 30%
+        cur=$(brightnessctl get 2>/dev/null)
+        echo "$cur" > "${STATE_FILE}.brightness"
+        brightnessctl set 30% &>/dev/null && log "Dimmed to 30% (brightnessctl)."
+    elif command -v xbacklight &>/dev/null; then
+        xbacklight -get > "${STATE_FILE}.brightness" 2>/dev/null
+        xbacklight -set 20 2>/dev/null && log "Dimmed to 20% (xbacklight)."
+    elif command -v xrandr &>/dev/null; then
+        xrandr --output "$(xrandr | grep ' connected' | head -1 | cut -d' ' -f1)" \
+               --brightness 0.4 2>/dev/null && log "Dimmed (xrandr)."
+    fi
+}
+
+dim_off() {
+    if command -v brightnessctl &>/dev/null && [[ -f "${STATE_FILE}.brightness" ]]; then
+        orig=$(cat "${STATE_FILE}.brightness")
+        brightnessctl set "$orig" &>/dev/null
+        rm -f "${STATE_FILE}.brightness"
+    elif command -v xbacklight &>/dev/null && [[ -f "${STATE_FILE}.brightness" ]]; then
+        orig=$(cat "${STATE_FILE}.brightness")
+        xbacklight -set "$orig" 2>/dev/null
+        rm -f "${STATE_FILE}.brightness"
+    elif command -v xrandr &>/dev/null; then
+        xrandr --output "$(xrandr | grep ' connected' | head -1 | cut -d' ' -f1)" \
+               --brightness 1.0 2>/dev/null
+    fi
+}
+
+pause_media() {
+    if command -v playerctl &>/dev/null; then
+        playerctl pause 2>/dev/null && log "Media paused (playerctl)."
+    elif command -v dbus-send &>/dev/null; then
+        dbus-send --print-reply --dest=org.mpris.MediaPlayer2.spotify \
+            /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player.Pause 2>/dev/null
+    fi
+}
+
+resume_media() {
+    if command -v playerctl &>/dev/null; then
+        playerctl play 2>/dev/null
+    fi
+}
+
+# ── Main toggle logic ──────────────────────────────────────────────────────
+
+case "${1:-toggle}" in
+    on|off|toggle|status) ;;
+    -h|--help)
+        echo "Usage: zenmode [on|off|toggle|status]"
+        echo "  Silences notifications, dims screen, pauses media."
+        echo "  Calling again (or 'off') reverses all changes."
+        exit 0 ;;
+    *) echo "zenmode: unknown command. Try --help."; exit 1 ;;
+esac
+
+current="off"
+[[ -f "$STATE_FILE" ]] && current=$(cat "$STATE_FILE")
+
+cmd="${1:-toggle}"
+[[ "$cmd" == "toggle" ]] && { [[ "$current" == "on" ]] && cmd="off" || cmd="on"; }
+
+if [[ "$cmd" == "status" ]]; then
+    echo -e "${BOLD}zenmode:${RESET} $current"
+    exit 0
+fi
+
+if [[ "$cmd" == "on" ]]; then
+    echo -e "${BOLD}🧘 Entering zen mode…${RESET}"
+    dnd_on; dim_on; pause_media
+    echo "on" > "$STATE_FILE"
+    ok "Zen mode ON. Type 'zenmode off' to restore."
+else
+    echo -e "${BOLD}🌅 Leaving zen mode…${RESET}"
+    dnd_off; dim_off; resume_media
+    echo "off" > "$STATE_FILE"
+    ok "Zen mode OFF. Everything restored."
+fi

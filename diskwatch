@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# diskwatch — monitor disk usage and alert when any mount exceeds a threshold.
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"; CYAN="\033[36m"
+
+WARN_PCT="${DISKWATCH_WARN:-80}"
+CRIT_PCT="${DISKWATCH_CRIT:-90}"
+INTERVAL="${DISKWATCH_INTERVAL:-300}"
+
+usage() {
+    cat <<EOF
+diskwatch — alert when disk usage exceeds thresholds
+
+Usage:
+  diskwatch                     Check all mounted filesystems once
+  diskwatch --watch             Monitor continuously (default interval: 300s)
+  diskwatch --path /data        Check a specific path only
+
+Options:
+  --warn N       Warning threshold % (default: $WARN_PCT)
+  --critical N   Critical threshold % (default: $CRIT_PCT)
+  --interval N   Check interval in seconds for --watch (default: $INTERVAL)
+  --path PATH    Check only the filesystem containing this path
+  --watch,-w     Keep running and check periodically
+  --once         Check once and exit (exit code: 1 if any threshold exceeded)
+  --json         Output as JSON
+  --no-notify    Skip desktop notifications even if notify-send is available
+  -h, --help     This help
+
+Environment: DISKWATCH_WARN, DISKWATCH_CRIT, DISKWATCH_INTERVAL
+EOF
+    exit 0
+}
+
+WATCH=0; ONCE=0; JSON=0; NO_NOTIFY=0; FILTER_PATH=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --warn)       WARN_PCT="$2";    shift 2 ;;
+        --critical)   CRIT_PCT="$2";    shift 2 ;;
+        --interval)   INTERVAL="$2";    shift 2 ;;
+        --path)       FILTER_PATH="$2"; shift 2 ;;
+        --watch|-w)   WATCH=1;          shift ;;
+        --once)       ONCE=1;           shift ;;
+        --json)       JSON=1;           shift ;;
+        --no-notify)  NO_NOTIFY=1;      shift ;;
+        -h|--help)    usage ;;
+        *) echo "diskwatch: unknown option '$1'" >&2; exit 1 ;;
+    esac
+done
+
+notify() {
+    local title="$1" body="$2" urgency="${3:-normal}"
+    [[ $NO_NOTIFY -eq 1 ]] && return
+    command -v notify-send &>/dev/null && \
+        notify-send --urgency="$urgency" "$title" "$body" 2>/dev/null || true
+}
+
+bar() {
+    local pct="$1" width=20
+    local filled=$(( pct * width / 100 ))
+    local col="$GREEN"
+    [[ $pct -ge $WARN_PCT ]] && col="$YELLOW"
+    [[ $pct -ge $CRIT_PCT ]] && col="$RED"
+    printf "%s%s%s%s" "$col" "$(printf '█%.0s' $(seq 1 $filled))" \
+           "$DIM" "$(printf '░%.0s' $(seq 1 $((width - filled))))"
+    printf "%s" "$RESET"
+}
+
+check_disks() {
+    local alerted=0
+
+    if [[ $JSON -eq 1 ]]; then
+        echo "["
+        first=1
+        df -P ${FILTER_PATH:-} 2>/dev/null | tail -n +2 | \
+        while IFS= read -r line; do
+            fs=$(echo "$line" | awk '{print $1}')
+            pct=$(echo "$line" | awk '{print $5}' | tr -d '%')
+            mount=$(echo "$line" | awk '{print $6}')
+            used=$(echo "$line" | awk '{print $3}')
+            avail=$(echo "$line" | awk '{print $4}')
+            [[ "$fs" == tmpfs* || "$fs" == devtmpfs* || "$fs" == udev* ]] && continue
+            [[ $first -eq 0 ]] && echo ","
+            printf '  {"fs":"%s","mount":"%s","used_pct":%s,"used_kb":%s,"avail_kb":%s}' \
+                   "$fs" "$mount" "$pct" "$used" "$avail"
+            first=0
+        done
+        echo ""; echo "]"; return 0
+    fi
+
+    printf "  %-20s %-12s %-10s %s\n" "FILESYSTEM" "MOUNT" "USE%" "BAR"
+    printf "  %s\n" "$(printf '─%.0s' {1..60})"
+
+    while IFS= read -r line; do
+        fs=$(echo "$line" | awk '{print $1}')
+        pct=$(echo "$line" | awk '{print $5}' | tr -d '%')
+        mount=$(echo "$line" | awk '{print $6}')
+        avail=$(echo "$line" | awk '{print $4}')
+
+        # Skip pseudo filesystems
+        [[ "$fs" == tmpfs* || "$fs" == devtmpfs* || "$fs" == udev* || \
+           "$fs" == "none" || "$fs" == overlay* ]] && continue
+
+        local col="$GREEN"
+        [[ $pct -ge $WARN_PCT ]] && col="$YELLOW"
+        [[ $pct -ge $CRIT_PCT ]] && col="$RED"
+
+        avail_h=$(echo "$avail" | awk '{
+            n=$1; if(n>1048576) printf "%.1fG",n/1048576
+            else if(n>1024) printf "%.0fM",n/1024
+            else printf "%dK",n}')
+
+        printf "  ${DIM}%-20s %-12s${RESET} ${col}%3d%%${RESET}  %s  ${DIM}%s avail${RESET}\n" \
+               "${fs:0:20}" "${mount:0:12}" "$pct" "$(bar $pct)" "$avail_h"
+
+        if [[ $pct -ge $CRIT_PCT ]]; then
+            alerted=1
+            notify "diskwatch: CRITICAL" "${mount} at ${pct}% (avail: ${avail_h})" "critical"
+        elif [[ $pct -ge $WARN_PCT ]]; then
+            alerted=1
+            notify "diskwatch: WARNING" "${mount} at ${pct}% (avail: ${avail_h})" "normal"
+        fi
+    done < <(df -P ${FILTER_PATH:-} 2>/dev/null | tail -n +2)
+
+    return $alerted
+}
+
+if [[ $WATCH -eq 1 ]]; then
+    echo -e "${BOLD}diskwatch${RESET}  ${DIM}warn=${WARN_PCT}%  critical=${CRIT_PCT}%  interval=${INTERVAL}s${RESET}"
+    echo -e "${DIM}Ctrl-C to stop.${RESET}\n"
+    lines=0
+    while true; do
+        [[ $lines -gt 0 ]] && printf "\033[%dA\033[J" "$lines"
+        ts=$(date '+%H:%M:%S')
+        printf "  ${DIM}%s${RESET}\n" "$ts"
+        check_disks
+        lines=$(( $(df -P ${FILTER_PATH:-} 2>/dev/null | tail -n +2 | \
+                    grep -cv '^tmpfs\|^devtmpfs\|^udev\|^none\|^overlay') + 3 ))
+        sleep "$INTERVAL"
+    done
+else
+    echo ""
+    check_disks
+    rc=$?
+    echo ""
+    exit $rc
+fi

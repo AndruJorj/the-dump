@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""bandwidth — real-time per-interface RX/TX bandwidth from /proc/net/dev."""
+import sys, time, os, signal, shutil, argparse
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; CYAN="\033[36m"; YELLOW="\033[33m"
+HIDE="\033[?25l"; SHOW="\033[?25h"
+UP = lambda n: f"\033[{n}A"
+CLR = "\033[2K"
+
+SPARKS = "▁▂▃▄▅▆▇█"
+
+def read_net_dev():
+    """Returns {iface: (rx_bytes, tx_bytes)}"""
+    ifaces = {}
+    try:
+        with open("/proc/net/dev") as f:
+            for line in f:
+                if "|" in line or not ":" in line:
+                    continue
+                iface, data = line.split(":", 1)
+                iface = iface.strip()
+                nums  = data.split()
+                ifaces[iface] = (int(nums[0]), int(nums[8]))
+    except Exception:
+        pass
+    return ifaces
+
+def human_rate(bps, width=9):
+    """Human-readable bits/s or bytes/s."""
+    for unit in ("B/s","KB/s","MB/s","GB/s"):
+        if bps < 1024:
+            return f"{bps:6.1f} {unit}"
+        bps /= 1024
+    return f"{bps:6.1f} GB/s"
+
+def spark(history, max_val):
+    if not max_val: max_val = 1
+    return "".join(SPARKS[min(int(v / max_val * (len(SPARKS)-1)), len(SPARKS)-1)]
+                   for v in history)
+
+def rate_colour(rate):
+    if rate > 10*1024**2:  return RED
+    if rate > 1*1024**2:   return YELLOW
+    if rate > 1024:        return GREEN
+    return DIM
+
+def main():
+    p = argparse.ArgumentParser(description="bandwidth — real-time network bandwidth")
+    p.add_argument("ifaces",     nargs="*",     help="interfaces to monitor (default: all non-lo)")
+    p.add_argument("-i","--interval", type=float, default=1.0, help="refresh interval (default 1s)")
+    p.add_argument("--bits",     action="store_true",      help="show bits/s instead of bytes/s")
+    p.add_argument("--json",     action="store_true",      help="output one JSON line per interval")
+    p.add_argument("--no-total", action="store_true",      help="hide cumulative totals")
+    p.add_argument("--history",  type=int, default=20,     help="sparkline history length")
+    args = p.parse_args()
+
+    signal.signal(signal.SIGINT,  lambda s,f: (print(SHOW), sys.exit(0)))
+    signal.signal(signal.SIGTERM, lambda s,f: (print(SHOW), sys.exit(0)))
+
+    HIST = args.history
+    prev   = read_net_dev()
+    time.sleep(args.interval)
+
+    # Initialise history per iface
+    rx_hist = {}; tx_hist = {}; rx_max = {}; tx_max = {}
+    rx_total = {}; tx_total = {}
+
+    lines_prev = 0
+
+    if not args.json:
+        print(HIDE, end="")
+
+    try:
+        while True:
+            curr = read_net_dev()
+            now  = time.strftime("%H:%M:%S")
+
+            # Determine which interfaces to show
+            ifaces = args.ifaces or [i for i in curr if i != "lo"]
+
+            rates = {}
+            for iface in ifaces:
+                if iface not in curr or iface not in prev:
+                    continue
+                drx = curr[iface][0] - prev[iface][0]
+                dtx = curr[iface][1] - prev[iface][1]
+                # Handle counter wrap or reset
+                drx = max(0, drx); dtx = max(0, dtx)
+                rx_rate = drx / args.interval
+                tx_rate = dtx / args.interval
+                if args.bits:
+                    rx_rate *= 8; tx_rate *= 8
+
+                # History
+                rx_hist.setdefault(iface, [0]*HIST)
+                tx_hist.setdefault(iface, [0]*HIST)
+                rx_hist[iface] = rx_hist[iface][1:] + [rx_rate]
+                tx_hist[iface] = tx_hist[iface][1:] + [tx_rate]
+                rx_max[iface]  = max(rx_hist[iface])
+                tx_max[iface]  = max(tx_hist[iface])
+
+                # Totals
+                rx_total[iface] = rx_total.get(iface, 0) + drx
+                tx_total[iface] = tx_total.get(iface, 0) + dtx
+
+                rates[iface] = (rx_rate, tx_rate)
+
+            prev = curr
+
+            if args.json:
+                import json
+                row = {"time": now, "ifaces": {}}
+                for iface, (rx, tx) in rates.items():
+                    row["ifaces"][iface] = {
+                        "rx_rate": round(rx, 1), "tx_rate": round(tx, 1),
+                        "rx_total": rx_total.get(iface, 0),
+                        "tx_total": tx_total.get(iface, 0),
+                    }
+                print(json.dumps(row))
+                sys.stdout.flush()
+                time.sleep(args.interval)
+                continue
+
+            # Erase previous output
+            if lines_prev:
+                sys.stdout.write(UP(lines_prev))
+
+            cols    = shutil.get_terminal_size().columns
+            out     = []
+            unit    = "b/s" if args.bits else "B/s"
+
+            # Header
+            out.append(f"{CLR}{BOLD}bandwidth{RESET}  "
+                       f"{DIM}{len(ifaces)} interface(s)  "
+                       f"interval={args.interval}s  {now}{RESET}")
+            out.append(f"{CLR}{DIM}{'─' * min(cols-2, 70)}{RESET}")
+
+            for iface in ifaces:
+                if iface not in rates:
+                    out.append(f"{CLR}{DIM}  {iface}: no data{RESET}")
+                    continue
+                rx, tx = rates[iface]
+                rx_col = rate_colour(rx); tx_col = rate_colour(tx)
+
+                rx_sp  = f"{DIM}{spark(rx_hist.get(iface,[0]*HIST), rx_max.get(iface,1))}{RESET}"
+                tx_sp  = f"{DIM}{spark(tx_hist.get(iface,[0]*HIST), tx_max.get(iface,1))}{RESET}"
+
+                out.append(
+                    f"{CLR}  {BOLD}{CYAN}{iface:<10}{RESET}  "
+                    f"{GREEN}↓{RESET} {rx_col}{human_rate(rx)}{RESET}  {rx_sp}  "
+                    f"{RED}↑{RESET} {tx_col}{human_rate(tx)}{RESET}  {tx_sp}"
+                )
+
+                if not args.no_total:
+                    rt = rx_total.get(iface,0); tt = tx_total.get(iface,0)
+                    out.append(
+                        f"{CLR}  {DIM}{'':10}  total: "
+                        f"↓ {human_rate(rt).strip()}  ↑ {human_rate(tt).strip()}{RESET}"
+                    )
+
+            out.append(f"{CLR}{DIM}q=quit  Ctrl-C to stop{RESET}")
+            print("\n".join(out), end="\n")
+            sys.stdout.flush()
+            lines_prev = len(out)
+            time.sleep(args.interval)
+
+    except KeyboardInterrupt:
+        print(SHOW)
+        sys.exit(0)
+
+if __name__ == "__main__":
+    main()

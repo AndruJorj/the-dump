@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""jsonpath — extract values from JSON using simple dot-path syntax. No jq needed."""
+import sys, json, re, argparse
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; CYAN="\033[36m"
+
+def parse_path(path_str):
+    """Parse 'a.b[2].c' into ['a','b',2,'c']."""
+    path_str = path_str.lstrip(".")
+    parts = []
+    for token in re.split(r'\.(?![^\[]*\])', path_str):
+        # Handle array indices: key[0] or [0]
+        m = re.match(r'^([^\[]*)\[(-?\d+)\]$', token)
+        if m:
+            key, idx = m.groups()
+            if key: parts.append(key)
+            parts.append(int(idx))
+        else:
+            if token: parts.append(token)
+    return parts
+
+def get_path(obj, parts):
+    """Walk the parsed path through obj. Raises KeyError/IndexError on miss."""
+    for part in parts:
+        if isinstance(part, int):
+            obj = obj[part]
+        elif isinstance(obj, dict):
+            obj = obj[part]
+        else:
+            raise KeyError(part)
+    return obj
+
+def format_value(val, raw=False, indent=2):
+    if raw:
+        if isinstance(val, str): return val
+        return json.dumps(val, indent=indent, ensure_ascii=False)
+    if isinstance(val, (dict, list)):
+        return json.dumps(val, indent=indent, ensure_ascii=False)
+    if val is None: return "null"
+    if isinstance(val, bool): return str(val).lower()
+    return str(val)
+
+def main():
+    p = argparse.ArgumentParser(
+        description="jsonpath — extract values from JSON with dot-path syntax",
+        epilog="Examples:\n  jsonpath .name config.json\n  jsonpath .servers[0].host infra.json\n  cat api.json | jsonpath .data.items\n  jsonpath .list[-1] data.json")
+    p.add_argument("path",          help="dot-path expression (e.g. .key.sub[0])")
+    p.add_argument("files",  nargs="*", default=["-"], help="JSON files (default: stdin)")
+    p.add_argument("--raw","-r",  action="store_true", help="print string values without quotes")
+    p.add_argument("--indent",    type=int, default=2)
+    p.add_argument("--null-ok",   action="store_true", help="exit 0 even if path not found")
+    p.add_argument("--keys","-k", action="store_true", help="print keys of result object")
+    p.add_argument("--length","-l",action="store_true",help="print length of result")
+    p.add_argument("--each","-e", action="store_true", help="if result is array, print each item on its own line")
+    p.add_argument("--type","-t", action="store_true", help="print type of result instead of value")
+    args = p.parse_args()
+
+    parts = parse_path(args.path)
+    exit_code = 0
+
+    for fpath in args.files:
+        try:
+            src  = sys.stdin if fpath == "-" else open(fpath)
+            data = json.load(src)
+            if fpath != "-": src.close()
+        except FileNotFoundError:
+            print(f"jsonpath: not found: {fpath}", file=sys.stderr); sys.exit(1)
+        except json.JSONDecodeError as e:
+            print(f"jsonpath: invalid JSON: {e}", file=sys.stderr); sys.exit(1)
+
+        try:
+            val = get_path(data, parts)
+        except (KeyError, IndexError, TypeError) as e:
+            if args.null_ok:
+                print("null"); continue
+            print(f"jsonpath: path not found: {args.path} ({e})", file=sys.stderr)
+            exit_code = 1; continue
+
+        if args.type:
+            t = type(val).__name__
+            if isinstance(val, bool): t = "bool"
+            elif val is None: t = "null"
+            print(t); continue
+
+        if args.keys:
+            if not isinstance(val, dict):
+                print("jsonpath: --keys requires an object", file=sys.stderr); exit_code=1; continue
+            for k in val: print(k)
+            continue
+
+        if args.length:
+            try: print(len(val))
+            except TypeError:
+                print("jsonpath: --length: value has no length", file=sys.stderr); exit_code=1
+            continue
+
+        if args.each and isinstance(val, list):
+            for item in val:
+                print(format_value(item, args.raw, args.indent))
+            continue
+
+        print(format_value(val, args.raw, args.indent))
+
+    sys.exit(exit_code)
+
+if __name__ == "__main__":
+    main()

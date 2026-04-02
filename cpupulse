@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""cpupulse — display per-core CPU usage as animated pulsing bars."""
+import sys, time, signal, shutil, argparse
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"; HIDE="\033[?25l"; SHOW="\033[?25h"
+UP = lambda n: f"\033[{n}A"
+CLR = "\033[2K"
+
+def read_stat():
+    cpus = {}
+    with open("/proc/stat") as f:
+        for line in f:
+            if not line.startswith("cpu"): break
+            parts = line.split()
+            name  = parts[0]
+            vals  = list(map(int, parts[1:]))
+            # user nice system idle iowait irq softirq steal ...
+            idle  = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            total = sum(vals)
+            cpus[name] = (idle, total)
+    return cpus
+
+def usage_pct(prev, curr):
+    d_idle  = curr[0] - prev[0]
+    d_total = curr[1] - prev[1]
+    if d_total == 0: return 0.0
+    return max(0.0, min(100.0, 100.0 * (1 - d_idle / d_total)))
+
+def bar_colour(pct):
+    if pct > 85:   return "\033[31m"   # red
+    if pct > 60:   return "\033[33m"   # yellow
+    if pct > 30:   return "\033[32m"   # green
+    return "\033[34m"                  # blue (idle-ish)
+
+PULSE_CHARS = "▁▂▃▄▅▆▇█"
+
+def spark_char(pct):
+    idx = int(pct / 100 * (len(PULSE_CHARS) - 1))
+    return PULSE_CHARS[idx]
+
+def render_bar(pct, width=28):
+    filled = int(width * pct / 100)
+    col    = bar_colour(pct)
+    return f"{col}{'█'*filled}{DIM}{'░'*(width-filled)}{RESET}"
+
+def main():
+    p = argparse.ArgumentParser(description="cpupulse — live CPU usage bars")
+    p.add_argument("--interval", "-i", type=float, default=1.0,
+                   help="update interval in seconds (default: 1.0)")
+    p.add_argument("--all", "-a", action="store_true",
+                   help="show all cores (default: summary + cores)")
+    p.add_argument("--spark", "-s", action="store_true",
+                   help="sparkline mode: one row of Unicode spark chars")
+    args = p.parse_args()
+
+    signal.signal(signal.SIGINT,  lambda s, f: (print(SHOW, end=""), sys.exit(0)))
+    signal.signal(signal.SIGTERM, lambda s, f: (print(SHOW, end=""), sys.exit(0)))
+
+    print(HIDE, end="")
+    prev = read_stat()
+    time.sleep(args.interval)
+
+    cols  = shutil.get_terminal_size().columns
+    lines_drawn = 0
+
+    try:
+        while True:
+            curr    = read_stat()
+            usages  = {}
+            for k in curr:
+                if k in prev:
+                    usages[k] = usage_pct(prev[k], curr[k])
+            prev = curr
+
+            # Erase previous output
+            if lines_drawn:
+                sys.stdout.write(UP(lines_drawn))
+
+            output_lines = []
+
+            if args.spark:
+                keys   = sorted(k for k in usages if k != "cpu")
+                sparks = "".join(bar_colour(usages[k]) + spark_char(usages[k]) + RESET
+                                 for k in keys)
+                total  = usages.get("cpu", 0.0)
+                output_lines.append(
+                    f"{CLR}{BOLD}CPU{RESET} {render_bar(total, 20)} "
+                    f"{total:5.1f}%  {DIM}cores:{RESET} {sparks}")
+            else:
+                # Summary bar
+                total = usages.get("cpu", 0.0)
+                output_lines.append(
+                    f"{CLR}{BOLD}{'CPU ALL':>8}{RESET}  "
+                    f"{render_bar(total, 30)}  {bar_colour(total)}{total:5.1f}%{RESET}")
+
+                if args.all or True:   # always show cores (hide if too many)
+                    keys = sorted(k for k in usages if k.startswith("cpu") and k != "cpu")
+                    # Limit to what fits
+                    max_cores = max(1, (shutil.get_terminal_size().lines - 6))
+                    for k in keys[:max_cores]:
+                        pct = usages[k]
+                        label = k.replace("cpu", "core ")
+                        output_lines.append(
+                            f"{CLR}{BOLD}{label:>8}{RESET}  "
+                            f"{render_bar(pct, 30)}  {bar_colour(pct)}{pct:5.1f}%{RESET}")
+
+                now_str = time.strftime("%H:%M:%S")
+                output_lines.append(f"{CLR}{DIM}  updated {now_str}  "
+                                    f"interval={args.interval}s  q to quit{RESET}")
+
+            print("\n".join(output_lines), end="\n")
+            sys.stdout.flush()
+            lines_drawn = len(output_lines)
+            time.sleep(args.interval)
+
+    except KeyboardInterrupt:
+        print(SHOW)
+        sys.exit(0)
+
+if __name__ == "__main__":
+    main()

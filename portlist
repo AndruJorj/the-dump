@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# portlist — list all listening TCP/UDP ports with owning process names.
+# Uses 'ss' (modern iproute2) with fallback to 'netstat'.
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+CYAN="\033[36m"; GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"
+
+usage() {
+    cat <<EOF
+portlist — show all listening ports with process names
+
+Usage:
+  portlist [OPTIONS]
+
+Options:
+  --tcp, -t       Show only TCP ports
+  --udp, -u       Show only UDP ports
+  --port N        Filter to a specific port number
+  --pid N         Filter to a specific PID
+  --name PATTERN  Filter by process name (substring match)
+  --sort [port|proto|pid|name]  Sort order (default: port)
+  --json          Output as JSON
+  --no-header     Omit column header line
+  -h, --help      This help
+
+Examples:
+  portlist
+  portlist --tcp --sort name
+  portlist --name nginx
+  portlist --port 8080
+  portlist --json | python3 -m json.tool
+EOF
+    exit 0
+}
+
+TCP=1; UDP=1; FILTER_PORT=""; FILTER_PID=""; FILTER_NAME=""
+SORT_BY="port"; JSON=0; NO_HEADER=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --tcp|-t)     UDP=0;             shift ;;
+        --udp|-u)     TCP=0;             shift ;;
+        --port)       FILTER_PORT="$2";  shift 2 ;;
+        --pid)        FILTER_PID="$2";   shift 2 ;;
+        --name)       FILTER_NAME="$2";  shift 2 ;;
+        --sort)       SORT_BY="$2";      shift 2 ;;
+        --json)       JSON=1;            shift ;;
+        --no-header)  NO_HEADER=1;       shift ;;
+        -h|--help)    usage ;;
+        *) echo "portlist: unknown option '$1'. Try --help." >&2; exit 1 ;;
+    esac
+done
+
+# ── Collect port data ─────────────────────────────────────────────────────────
+# Format: proto|localaddr|port|pid|name
+declare -a ENTRIES
+
+parse_ss() {
+    # ss -tlnup or ss -ulnup
+    # Output: Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port Process
+    local proto_flag="$1"
+    local proto_label="$2"
+    while IFS= read -r line; do
+        [[ "$line" == Netid* ]] && continue
+        # Extract local address:port
+        local_addr=$(echo "$line" | awk '{print $5}')
+        port="${local_addr##*:}"
+        addr="${local_addr%:*}"
+        # Extract process info: users:(("name",pid=N,...))
+        proc_info=$(echo "$line" | grep -oP 'users:\(\(".*?"\)' | head -1)
+        pid=""; name=""
+        if [[ -n "$proc_info" ]]; then
+            name=$(echo "$proc_info" | grep -oP '"[^"]*"' | head -1 | tr -d '"')
+            pid=$(echo "$proc_info" | grep -oP 'pid=\K[0-9]+' | head -1)
+        fi
+        [[ "$port" =~ ^[0-9]+$ ]] || continue
+        ENTRIES+=("${proto_label}|${addr}|${port}|${pid:-?}|${name:-?}")
+    done < <(ss -${proto_flag}lnup 2>/dev/null | tail -n +2)
+}
+
+parse_netstat() {
+    # Fallback: netstat -tlnup / -ulnup
+    local proto_flag="$1"
+    local proto_label="$2"
+    while IFS= read -r line; do
+        [[ "$line" == *Proto* || "$line" == Active* ]] && continue
+        proto_raw=$(echo "$line" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')
+        [[ "$proto_raw" != *"$proto_flag"* ]] && continue
+        local_addr=$(echo "$line" | awk '{print $4}')
+        port="${local_addr##*:}"
+        addr="${local_addr%:*}"
+        proc=$(echo "$line" | awk '{print $NF}')
+        pid="?"; name="?"
+        if [[ "$proc" =~ ^([0-9]+)/(.+)$ ]]; then
+            pid="${BASH_REMATCH[1]}"; name="${BASH_REMATCH[2]}"
+        fi
+        [[ "$port" =~ ^[0-9]+$ ]] || continue
+        ENTRIES+=("${proto_label}|${addr}|${port}|${pid}|${name}")
+    done < <(netstat -${proto_flag}lnup 2>/dev/null | tail -n +2)
+}
+
+if command -v ss &>/dev/null; then
+    [[ $TCP -eq 1 ]] && parse_ss "t" "TCP"
+    [[ $UDP -eq 1 ]] && parse_ss "u" "UDP"
+else
+    [[ $TCP -eq 1 ]] && parse_netstat "t" "TCP"
+    [[ $UDP -eq 1 ]] && parse_netstat "u" "UDP"
+fi
+
+if [[ ${#ENTRIES[@]} -eq 0 ]]; then
+    echo -e "${YELLOW}portlist: no listening ports found (try running as root for full info).${RESET}" >&2
+    exit 0
+fi
+
+# ── Filter ────────────────────────────────────────────────────────────────────
+filtered=()
+for e in "${ENTRIES[@]}"; do
+    IFS='|' read -r proto addr port pid name <<< "$e"
+    [[ -n "$FILTER_PORT" && "$port" != "$FILTER_PORT" ]] && continue
+    [[ -n "$FILTER_PID"  && "$pid"  != "$FILTER_PID"  ]] && continue
+    [[ -n "$FILTER_NAME" && "$name" != *"$FILTER_NAME"* ]] && continue
+    filtered+=("$e")
+done
+
+# ── Sort ──────────────────────────────────────────────────────────────────────
+sort_key() {
+    case "$SORT_BY" in
+        proto) echo 1 ;;
+        port)  echo 3 ;;
+        pid)   echo 4 ;;
+        name)  echo 5 ;;
+        *)     echo 3 ;;
+    esac
+}
+
+IFS=$'\n' sorted=($(printf '%s\n' "${filtered[@]}" | \
+    sort -t'|' -k$(sort_key),$(sort_key) -n 2>/dev/null))
+
+# ── JSON output ───────────────────────────────────────────────────────────────
+if [[ $JSON -eq 1 ]]; then
+    echo "["
+    first=1
+    for e in "${sorted[@]}"; do
+        IFS='|' read -r proto addr port pid name <<< "$e"
+        [[ $first -eq 1 ]] && first=0 || echo ","
+        printf '  {"proto":"%s","addr":"%s","port":%s,"pid":"%s","name":"%s"}' \
+               "$proto" "$addr" "$port" "$pid" "$name"
+    done
+    echo ""; echo "]"
+    exit 0
+fi
+
+# ── Pretty output ─────────────────────────────────────────────────────────────
+[[ $NO_HEADER -eq 0 ]] && \
+    printf "${BOLD}%-6s %-22s %6s %8s  %-s${RESET}\n" \
+           "PROTO" "ADDRESS" "PORT" "PID" "PROCESS"
+[[ $NO_HEADER -eq 0 ]] && \
+    printf "${DIM}%s${RESET}\n" "$(printf '─%.0s' {1..60})"
+
+for e in "${sorted[@]}"; do
+    IFS='|' read -r proto addr port pid name <<< "$e"
+    proto_col="$CYAN"; [[ "$proto" == "UDP" ]] && proto_col="$YELLOW"
+    name_col="$GREEN"; [[ "$name" == "?" ]] && name_col="$DIM"
+    printf "${proto_col}${BOLD}%-6s${RESET} ${DIM}%-22s${RESET} ${BOLD}%6s${RESET} %8s  ${name_col}%s${RESET}\n" \
+           "$proto" "${addr:0:22}" "$port" "${pid:0:8}" "${name:0:30}"
+done
+
+[[ $NO_HEADER -eq 0 ]] && printf "\n${DIM}%d port(s) shown${RESET}\n\n" "${#sorted[@]}"

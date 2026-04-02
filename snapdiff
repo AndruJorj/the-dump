@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""snapdiff — snapshot a directory tree; diff it against a later state."""
+import sys, os, json, hashlib, time, argparse, fnmatch
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; YELLOW="\033[33m"; CYAN="\033[36m"
+
+def human(n):
+    for u in ("B","KB","MB","GB"):
+        if n < 1024: return f"{n:.1f} {u}"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+def hash_file(path, quick=False):
+    """SHA-256 of file content. If quick=True, only hash first+last 32KB."""
+    h = hashlib.sha256()
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            if quick and size > 65536:
+                h.update(f.read(32768))
+                f.seek(-32768, 2)
+                h.update(f.read(32768))
+            else:
+                for blk in iter(lambda: f.read(65536), b""):
+                    h.update(blk)
+        return h.hexdigest()
+    except (OSError, PermissionError):
+        return None
+
+def snapshot(root, exclude, quick_hash, quiet):
+    """Walk root and return {relpath: {size, mtime, hash}}."""
+    result = {}
+    count  = 0
+    root   = os.path.abspath(root)
+
+    for dirpath, dirs, files in os.walk(root):
+        # Prune excludes
+        dirs[:] = [d for d in dirs if d not in exclude]
+        for fname in files:
+            full    = os.path.join(dirpath, fname)
+            relpath = os.path.relpath(full, root)
+
+            # Check glob excludes
+            if any(fnmatch.fnmatch(relpath, pat) for pat in exclude):
+                continue
+
+            try:
+                st   = os.stat(full)
+                size = st.st_size
+                mtime= st.st_mtime
+            except OSError:
+                continue
+
+            digest = hash_file(full, quick_hash)
+            result[relpath] = {"size": size, "mtime": round(mtime, 3),
+                               "hash": digest}
+            count += 1
+            if not quiet and count % 200 == 0:
+                sys.stderr.write(f"\r  {count} files…")
+                sys.stderr.flush()
+
+    if not quiet:
+        sys.stderr.write(f"\r  {count} files indexed{' '*20}\n")
+    return result
+
+def diff_snapshots(old, new):
+    old_keys = set(old)
+    new_keys = set(new)
+
+    added   = sorted(new_keys - old_keys)
+    removed = sorted(old_keys - new_keys)
+    changed = []
+    unchanged = 0
+
+    for path in sorted(old_keys & new_keys):
+        o = old[path]; n = new[path]
+        if o.get("hash") and n.get("hash") and o["hash"] != n["hash"]:
+            changed.append((path, o, n))
+        elif o["mtime"] != n["mtime"] and not (o.get("hash") and n.get("hash")):
+            changed.append((path, o, n))
+        else:
+            unchanged += 1
+
+    return added, removed, changed, unchanged
+
+def main():
+    p = argparse.ArgumentParser(
+        description="snapdiff — snapshot a directory; diff it later",
+        epilog="""Workflow:
+  snapdiff save . > snap.json        # take snapshot now
+  # … do stuff to the directory …
+  snapdiff compare snap.json .       # see what changed
+""")
+    sub = p.add_subparsers(dest="cmd")
+
+    sv = sub.add_parser("save",    help="Snapshot a directory to stdout (JSON)")
+    sv.add_argument("path",        default=".", nargs="?", help="directory to snapshot")
+    sv.add_argument("--exclude","-x", action="append", default=[".git","__pycache__","node_modules",".cache"],
+                    help="exclude pattern (dir name or glob, repeatable)")
+    sv.add_argument("--quick",     action="store_true",  help="fast mode: hash only first+last 32KB")
+    sv.add_argument("--quiet","-q",action="store_true")
+
+    cm = sub.add_parser("compare", help="Compare snapshot file to current state")
+    cm.add_argument("snapshot",    help="snapshot JSON file")
+    cm.add_argument("path",        default=".", nargs="?", help="directory to compare against")
+    cm.add_argument("--exclude","-x", action="append", default=[".git","__pycache__","node_modules",".cache"])
+    cm.add_argument("--quick",     action="store_true")
+    cm.add_argument("--json",      action="store_true",   help="output as JSON")
+    cm.add_argument("--quiet","-q",action="store_true")
+    cm.add_argument("--no-unchanged", action="store_true", help="hide unchanged file count")
+
+    args = p.parse_args()
+    if not args.cmd:
+        p.print_help(); sys.exit(0)
+
+    # ── Save ──────────────────────────────────────────────────────────────────
+    if args.cmd == "save":
+        root = os.path.abspath(args.path)
+        if not args.quiet:
+            print(f"snapdiff: snapshotting {root} …", file=sys.stderr)
+        data = snapshot(root, set(args.exclude), args.quick, args.quiet)
+        output = {
+            "snapdiff_version": 1,
+            "root":      root,
+            "timestamp": time.time(),
+            "timestamp_fmt": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "files":     len(data),
+            "quick":     args.quick,
+            "entries":   data,
+        }
+        json.dump(output, sys.stdout, indent=2)
+        print()
+        if not args.quiet:
+            print(f"snapdiff: {len(data)} files saved.", file=sys.stderr)
+        return
+
+    # ── Compare ───────────────────────────────────────────────────────────────
+    try:
+        with open(args.snapshot) as f:
+            snap = json.load(f)
+    except FileNotFoundError:
+        print(f"snapdiff: snapshot not found: {args.snapshot}", file=sys.stderr); sys.exit(1)
+    except json.JSONDecodeError as e:
+        print(f"snapdiff: invalid snapshot JSON: {e}", file=sys.stderr); sys.exit(1)
+
+    old_entries = snap.get("entries", {})
+    snap_time   = snap.get("timestamp_fmt", "?")
+    snap_root   = snap.get("root", "?")
+
+    root = os.path.abspath(args.path)
+    if not args.quiet:
+        print(f"\n{BOLD}snapdiff compare{RESET}  "
+              f"{DIM}{args.snapshot} ({snap_time}){RESET}  →  {CYAN}{root}{RESET}\n",
+              file=sys.stderr)
+        print(f"  Scanning current state…", file=sys.stderr)
+
+    new_entries = snapshot(root, set(args.exclude), args.quick, args.quiet)
+    added, removed, changed, unchanged = diff_snapshots(old_entries, new_entries)
+
+    if args.json:
+        out = {
+            "snapshot_time": snap_time,
+            "snapshot_root": snap_root,
+            "current_root":  root,
+            "added":   added,
+            "removed": removed,
+            "changed": [{"path":p,"old_size":o["size"],"new_size":n["size"]} for p,o,n in changed],
+            "unchanged": unchanged,
+        }
+        print(json.dumps(out, indent=2)); return
+
+    if not added and not removed and not changed:
+        print(f"{GREEN}✔  No changes detected.{RESET}\n")
+        return
+
+    if added:
+        print(f"{GREEN}{BOLD}+ {len(added)} added{RESET}")
+        for p in added[:50]:
+            size = new_entries[p]["size"]
+            print(f"  {GREEN}+{RESET} {p}  {DIM}{human(size)}{RESET}")
+        if len(added) > 50:
+            print(f"  {DIM}… +{len(added)-50} more{RESET}")
+        print()
+
+    if removed:
+        print(f"{RED}{BOLD}− {len(removed)} removed{RESET}")
+        for p in removed[:50]:
+            size = old_entries[p]["size"]
+            print(f"  {RED}−{RESET} {p}  {DIM}{human(size)}{RESET}")
+        if len(removed) > 50:
+            print(f"  {DIM}… +{len(removed)-50} more{RESET}")
+        print()
+
+    if changed:
+        print(f"{YELLOW}{BOLD}~ {len(changed)} modified{RESET}")
+        for path, o, n in changed[:50]:
+            size_diff = n["size"] - o["size"]
+            diff_str  = (f"+{human(size_diff)}" if size_diff >= 0 else f"-{human(-size_diff)}")
+            print(f"  {YELLOW}~{RESET} {path}  "
+                  f"{DIM}{human(o['size'])} → {human(n['size'])}  ({diff_str}){RESET}")
+        if len(changed) > 50:
+            print(f"  {DIM}… +{len(changed)-50} more{RESET}")
+        print()
+
+    if not args.no_unchanged:
+        print(f"  {DIM}unchanged: {unchanged}{RESET}")
+
+    total_new = sum(e["size"] for e in new_entries.values())
+    print(f"\n  {DIM}current size: {human(total_new)}{RESET}\n")
+
+if __name__ == "__main__":
+    main()

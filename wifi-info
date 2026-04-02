@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# wifi-info — show current WiFi connection details.
+# Uses: iw (modern), iwconfig (legacy), nmcli (NetworkManager), or /proc.
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"; CYAN="\033[36m"
+
+usage() {
+    cat <<EOF
+wifi-info — show WiFi connection details
+
+Usage:
+  wifi-info [OPTIONS]
+
+Options:
+  --json        Output as JSON
+  --watch,-w    Refresh every 3 seconds
+  --iface IFACE Specify interface (default: auto-detect)
+  -h, --help    This help
+EOF
+    exit 0
+}
+
+JSON=0; WATCH=0; IFACE=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --json)   JSON=1;     shift ;;
+        --watch|-w) WATCH=1;  shift ;;
+        --iface)  IFACE="$2"; shift 2 ;;
+        -h|--help) usage ;;
+        *) echo "wifi-info: unknown option '$1'"; exit 1 ;;
+    esac
+done
+
+# ── Find WiFi interface ───────────────────────────────────────────────────────
+find_iface() {
+    if [[ -n "$IFACE" ]]; then echo "$IFACE"; return; fi
+    # Try iw
+    if command -v iw &>/dev/null; then
+        iw dev 2>/dev/null | awk '/Interface/{print $2}' | head -1
+        return
+    fi
+    # Try /sys/class/net for wireless
+    for d in /sys/class/net/*/wireless; do
+        [[ -d "$d" ]] && basename "$(dirname "$d")" && return
+    done
+    # Try iwconfig
+    if command -v iwconfig &>/dev/null; then
+        iwconfig 2>/dev/null | grep -oP '^\S+(?=.*ESSID)' | head -1
+        return
+    fi
+    echo ""
+}
+
+signal_bar() {
+    local sig="$1"  # in dBm, e.g. -65
+    # Convert dBm to % (rough: -30=100%, -90=0%)
+    local pct=$(( (sig + 90) * 100 / 60 ))
+    [[ $pct -gt 100 ]] && pct=100
+    [[ $pct -lt 0   ]] && pct=0
+    local filled=$(( pct * 10 / 100 ))
+    local col="$GREEN"
+    [[ $pct -lt 50 ]] && col="$YELLOW"
+    [[ $pct -lt 25 ]] && col="$RED"
+    echo -n "${col}$(printf '█%.0s' $(seq 1 $filled))${DIM}$(printf '░%.0s' $(seq 1 $((10-filled))))${RESET} ${col}${pct}%${RESET} (${sig} dBm)"
+}
+
+gather() {
+    local iface="$1"
+    local ssid="" bssid="" signal="" freq="" channel="" bitrate="" ip="" security=""
+    local rx_bytes="" tx_bytes="" mode="" txpower=""
+
+    # ── iw ────────────────────────────────────────────────────────────────────
+    if command -v iw &>/dev/null; then
+        local iw_out; iw_out=$(iw dev "$iface" link 2>/dev/null)
+        if [[ "$iw_out" == *"Not connected"* ]]; then
+            echo "NOT_CONNECTED"; return
+        fi
+        ssid=$(echo "$iw_out"    | grep -oP '(?<=SSID: ).+')
+        bssid=$(echo "$iw_out"   | grep -oP '(?<=Connected to )[0-9a-f:]+')
+        signal=$(echo "$iw_out"  | grep -oP '(?<=signal: )-\d+')
+        freq=$(echo "$iw_out"    | grep -oP '(?<=freq: )\d+')
+        bitrate=$(echo "$iw_out" | grep -oP '(?<=tx bitrate: )[\d.]+\s*\S+')
+        txpower=$(iw dev "$iface" info 2>/dev/null | grep -oP '(?<=txpower )\S+')
+
+        local iw_scan; iw_scan=$(iw dev "$iface" station dump 2>/dev/null)
+        rx_bytes=$(echo "$iw_scan" | grep -oP '(?<=rx bytes:\s+)\d+')
+        tx_bytes=$(echo "$iw_scan" | grep -oP '(?<=tx bytes:\s+)\d+')
+    fi
+
+    # ── nmcli fallback / supplement ───────────────────────────────────────────
+    if command -v nmcli &>/dev/null; then
+        local nm; nm=$(nmcli -t -f DEVICE,CONNECTION,TYPE,IP4.ADDRESS dev show "$iface" 2>/dev/null)
+        [[ -z "$ssid" ]] && ssid=$(nmcli -t -f NAME connection show --active 2>/dev/null | head -1)
+        ip=$(echo "$nm" | grep -oP '(?<=IP4\.ADDRESS\[1\]:)\S+' | cut -d/ -f1)
+        security=$(nmcli -t -f SECURITY device wifi list ifname "$iface" 2>/dev/null |
+                   grep -v "^--" | head -2 | tail -1 | awk -F: '{print $NF}')
+    fi
+
+    # ── IP from ip/ifconfig if not found ─────────────────────────────────────
+    if [[ -z "$ip" ]]; then
+        ip=$(ip addr show "$iface" 2>/dev/null | grep -oP '(?<=inet )\S+' | cut -d/ -f1 | head -1)
+    fi
+    if [[ -z "$ip" ]]; then
+        ip=$(ifconfig "$iface" 2>/dev/null | grep -oP '(?<=inet )\S+' | head -1)
+    fi
+
+    # ── Channel from freq ────────────────────────────────────────────────────
+    if [[ -n "$freq" ]]; then
+        if   [[ $freq -ge 5000 ]]; then channel="5 GHz"
+        elif [[ $freq -ge 2400 ]]; then channel="2.4 GHz"
+        fi
+        channel="${freq} MHz (${channel})"
+    fi
+
+    # ── Output ────────────────────────────────────────────────────────────────
+    if [[ $JSON -eq 1 ]]; then
+        printf '{"iface":"%s","ssid":"%s","bssid":"%s","signal_dbm":"%s",' \
+               "$iface" "$ssid" "$bssid" "$signal"
+        printf '"freq_mhz":"%s","bitrate":"%s","ip":"%s","security":"%s",' \
+               "$freq" "$bitrate" "$ip" "$security"
+        printf '"rx_bytes":"%s","tx_bytes":"%s"}\n' "$rx_bytes" "$tx_bytes"
+        return
+    fi
+
+    echo -e "\n${BOLD}WiFi${RESET}  ${CYAN}${iface}${RESET}\n"
+    printf "  ${BOLD}%-12s${RESET} %s\n" "SSID"    "${ssid:-?}"
+    printf "  ${BOLD}%-12s${RESET} %s\n" "BSSID"   "${bssid:-?}"
+    printf "  ${BOLD}%-12s${RESET} %s\n" "Signal"  "$(signal_bar "${signal:--99}")"
+    printf "  ${BOLD}%-12s${RESET} %s\n" "Freq"    "${channel:-?}"
+    printf "  ${BOLD}%-12s${RESET} %s\n" "Bitrate" "${bitrate:-?}"
+    printf "  ${BOLD}%-12s${RESET} %s\n" "IP"      "${ip:-?}"
+    [[ -n "$security"  ]] && printf "  ${BOLD}%-12s${RESET} %s\n" "Security" "$security"
+    [[ -n "$txpower"   ]] && printf "  ${BOLD}%-12s${RESET} %s\n" "TX power" "${txpower} dBm"
+
+    # Traffic
+    if [[ -n "$rx_bytes" || -n "$tx_bytes" ]]; then
+        fmt_bytes() {
+            local b="${1:-0}"
+            awk "BEGIN{b=$b;u=\"B\";if(b>1073741824){printf \"%.1f GB\",b/1073741824}else if(b>1048576){printf \"%.1f MB\",b/1048576}else if(b>1024){printf \"%.1f KB\",b/1024}else{printf \"%d B\",b}}"
+        }
+        printf "  ${BOLD}%-12s${RESET} ${GREEN}↓ %s${RESET}  ${RED}↑ %s${RESET}\n" \
+               "Traffic" "$(fmt_bytes "$rx_bytes")" "$(fmt_bytes "$tx_bytes")"
+    fi
+    echo ""
+}
+
+run() {
+    local iface; iface=$(find_iface)
+    if [[ -z "$iface" ]]; then
+        echo -e "${RED}wifi-info: no wireless interface found.${RESET}" >&2; exit 1
+    fi
+    local result; result=$(gather "$iface")
+    if [[ "$result" == "NOT_CONNECTED" ]]; then
+        echo -e "${YELLOW}wifi-info: ${iface} is not connected to any network.${RESET}"; exit 0
+    fi
+    echo "$result"
+}
+
+if [[ $WATCH -eq 1 ]]; then
+    trap 'echo; exit 0' INT
+    lines=0
+    while true; do
+        [[ $lines -gt 0 ]] && printf "\033[%dA\033[J" "$lines"
+        out=$(run)
+        echo "$out"
+        lines=$(echo "$out" | wc -l)
+        sleep 3
+    done
+else
+    run
+fi

@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""portforward — forward a local TCP port to a remote host:port. Zero deps."""
+import sys, socket, threading, time, signal, argparse, re
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; YELLOW="\033[33m"; CYAN="\033[36m"
+
+_stats = {"connections": 0, "bytes_fwd": 0, "bytes_rev": 0, "active": 0}
+_lock  = threading.Lock()
+
+def relay(src, dst, key):
+    """Relay bytes from src to dst; update stats."""
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data: break
+            dst.sendall(data)
+            with _lock:
+                _stats[key] += len(data)
+    except (OSError, BrokenPipeError):
+        pass
+    finally:
+        try: src.shutdown(socket.SHUT_RD)
+        except: pass
+        try: dst.shutdown(socket.SHUT_WR)
+        except: pass
+
+def handle(client, remote_host, remote_port, verbose):
+    client_addr = client.getpeername()
+    with _lock:
+        _stats["connections"] += 1
+        _stats["active"]      += 1
+
+    if verbose:
+        print(f"  {GREEN}→{RESET}  {client_addr[0]}:{client_addr[1]}  "
+              f"→  {remote_host}:{remote_port}")
+    try:
+        remote = socket.create_connection((remote_host, remote_port), timeout=10)
+    except OSError as e:
+        print(f"  {RED}✘  could not connect to {remote_host}:{remote_port}: {e}{RESET}")
+        client.close()
+        with _lock: _stats["active"] -= 1
+        return
+
+    t1 = threading.Thread(target=relay, args=(client, remote, "bytes_fwd"), daemon=True)
+    t2 = threading.Thread(target=relay, args=(remote, client, "bytes_rev"), daemon=True)
+    t1.start(); t2.start()
+    t1.join();  t2.join()
+    try: client.close()
+    except: pass
+    try: remote.close()
+    except: pass
+
+    with _lock: _stats["active"] -= 1
+    if verbose:
+        print(f"  {DIM}closed {client_addr[0]}:{client_addr[1]}{RESET}")
+
+def parse_spec(spec):
+    """Parse '8080 -> localhost:3000' or '8080:localhost:3000' or '8080 localhost 3000'."""
+    spec = spec.strip()
+    # Arrow style: "8080 -> host:port"
+    m = re.match(r'^(\d+)\s*->\s*([^:]+):(\d+)$', spec)
+    if m: return int(m.group(1)), m.group(2), int(m.group(3))
+    # Colon style: "8080:host:3000"
+    m = re.match(r'^(\d+):([^:]+):(\d+)$', spec)
+    if m: return int(m.group(1)), m.group(2), int(m.group(3))
+    return None
+
+def human(n):
+    for u in ("B","KB","MB","GB"):
+        if n < 1024: return f"{n:.1f}{u}"
+        n /= 1024
+    return f"{n:.1f}TB"
+
+def main():
+    p = argparse.ArgumentParser(
+        description="portforward — forward a local port to remote host:port",
+        epilog="""Examples:
+  portforward 8080 localhost 3000
+  portforward 5432 db.internal 5432
+  portforward --bind 127.0.0.1 9200 es-cluster 9200
+  portforward "8080 -> localhost:3000"   (quoted arrow syntax)""")
+    p.add_argument("args",         nargs="+",
+                   help="local_port remote_host remote_port  OR  'port -> host:port'")
+    p.add_argument("--bind","-b",  default="0.0.0.0",
+                   help="bind address (default 0.0.0.0)")
+    p.add_argument("--timeout",    type=float, default=None)
+    p.add_argument("--verbose","-v", action="store_true", default=True)
+    p.add_argument("--quiet","-q", action="store_true")
+    args = p.parse_args()
+
+    if args.quiet: args.verbose = False
+
+    # Parse address spec
+    joined = " ".join(args.args)
+    parsed = parse_spec(joined)
+    if not parsed:
+        # Positional: local_port host remote_port
+        if len(args.args) == 3:
+            try: parsed = int(args.args[0]), args.args[1], int(args.args[2])
+            except ValueError: parsed = None
+    if not parsed:
+        print("portforward: usage: portforward local_port remote_host remote_port",
+              file=sys.stderr); sys.exit(1)
+
+    local_port, remote_host, remote_port = parsed
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        server.bind((args.bind, local_port))
+    except OSError as e:
+        print(f"portforward: cannot bind :{local_port}: {e}", file=sys.stderr); sys.exit(1)
+    server.listen(64)
+
+    print(f"\n{BOLD}portforward{RESET}  "
+          f"{CYAN}{args.bind}:{local_port}{RESET}  "
+          f"→  {CYAN}{remote_host}:{remote_port}{RESET}\n"
+          f"{DIM}Ctrl-C to stop.{RESET}\n")
+
+    stop = threading.Event()
+
+    def handle_signal(sig, frame):
+        stop.set()
+        server.close()
+
+    signal.signal(signal.SIGINT,  handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    # Stats thread
+    def print_stats():
+        while not stop.is_set():
+            time.sleep(10)
+            if not args.quiet:
+                with _lock:
+                    print(f"  {DIM}connections={_stats['connections']}  "
+                          f"active={_stats['active']}  "
+                          f"↓{human(_stats['bytes_fwd'])}  "
+                          f"↑{human(_stats['bytes_rev'])}{RESET}")
+    threading.Thread(target=print_stats, daemon=True).start()
+
+    server.settimeout(1.0)
+    while not stop.is_set():
+        try:
+            client, _ = server.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        t = threading.Thread(target=handle,
+                             args=(client, remote_host, remote_port, args.verbose),
+                             daemon=True)
+        t.start()
+
+    print(f"\n{DIM}portforward stopped.  "
+          f"total connections: {_stats['connections']}  "
+          f"↓{human(_stats['bytes_fwd'])}  ↑{human(_stats['bytes_rev'])}{RESET}")
+
+if __name__ == "__main__":
+    main()

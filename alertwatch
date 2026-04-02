@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# alertwatch — watch a file or command output for a regex pattern; notify on match.
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; YELLOW="\033[33m"; CYAN="\033[36m"
+
+usage() {
+    cat <<EOF
+alertwatch — watch a file or command for a pattern; alert on match
+
+Usage:
+  alertwatch --file FILE --pattern REGEX
+  alertwatch --cmd  CMD  --pattern REGEX
+  alertwatch --pattern REGEX FILE          (shorthand, tail mode)
+
+Options:
+  --file FILE, -f FILE    File to tail (like tail -f)
+  --cmd CMD,  -c CMD      Command to run repeatedly and check output
+  --pattern PATTERN, -p   Regex pattern to watch for (required)
+  --title TEXT            Notification title (default: alertwatch)
+  --interval N            Seconds between command re-runs (default: 5)
+  --once                  Exit after first match
+  --invert, -v            Alert when pattern is ABSENT (like grep -v)
+  --ignore-case, -i       Case-insensitive matching
+  --bell                  Ring terminal bell on match
+  --run CMD               Run this command on match (in addition to notifying)
+  --quiet,-q              Don't echo matched lines to terminal
+  -h, --help              This help
+
+Examples:
+  alertwatch --file /var/log/syslog --pattern 'error|fail' --once
+  alertwatch --cmd 'systemctl is-active nginx' --pattern '^active' --invert
+  alertwatch --pattern 'BUILD SUCCESSFUL' build.log --bell --once
+  alertwatch -f app.log -p 'CRITICAL' --run 'notify-send "ALERT" "Critical error"'
+EOF
+    exit 0
+}
+
+FILE=""; CMD=""; PATTERN=""; TITLE="alertwatch"; INTERVAL=5
+ONCE=0; INVERT=0; ICASE=0; BELL=0; RUN_CMD=""; QUIET=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --file|-f)      FILE="$2";      shift 2 ;;
+        --cmd|-c)       CMD="$2";       shift 2 ;;
+        --pattern|-p)   PATTERN="$2";   shift 2 ;;
+        --title)        TITLE="$2";     shift 2 ;;
+        --interval)     INTERVAL="$2";  shift 2 ;;
+        --once)         ONCE=1;         shift ;;
+        --invert|-v)    INVERT=1;       shift ;;
+        --ignore-case|-i) ICASE=1;      shift ;;
+        --bell)         BELL=1;         shift ;;
+        --run)          RUN_CMD="$2";   shift 2 ;;
+        --quiet|-q)     QUIET=1;        shift ;;
+        -h|--help)      usage ;;
+        -*)  echo "alertwatch: unknown option '$1'. Try --help." >&2; exit 1 ;;
+        *)
+            # Positional: treat as file if no --file yet
+            [[ -z "$FILE" ]] && FILE="$1" || true
+            shift ;;
+    esac
+done
+
+if [[ -z "$PATTERN" ]]; then
+    echo "alertwatch: --pattern is required. Try --help." >&2; exit 1
+fi
+if [[ -z "$FILE" && -z "$CMD" ]]; then
+    echo "alertwatch: --file or --cmd required. Try --help." >&2; exit 1
+fi
+
+# ── Notification ──────────────────────────────────────────────────────────────
+notify() {
+    local title="$1" body="$2"
+    if command -v notify-send &>/dev/null; then
+        notify-send --urgency=normal "$title" "$body" 2>/dev/null
+    elif command -v kdialog &>/dev/null; then
+        kdialog --passivepopup "$body" 5 --title "$title" 2>/dev/null &
+    elif command -v zenity &>/dev/null; then
+        zenity --notification --text="$title: $body" 2>/dev/null &
+    fi
+}
+
+matched() {
+    local line="$1"
+    [[ $QUIET -eq 0 ]] && \
+        echo -e "\n${RED}${BOLD}⚡ MATCH${RESET}  ${CYAN}${line:0:120}${RESET}"
+    [[ $BELL -eq 1 ]] && printf '\a\a'
+    notify "$TITLE" "${line:0:80}"
+    [[ -n "$RUN_CMD" ]] && eval "$RUN_CMD"
+    [[ $ONCE -eq 1 ]] && exit 0
+}
+
+grep_args=(-E)
+[[ $ICASE -eq 1 ]] && grep_args+=(-i)
+
+echo -e "${BOLD}alertwatch${RESET}  ${DIM}pattern=${PATTERN}  ${FILE:+file=$FILE}${CMD:+cmd=$CMD}${RESET}"
+echo -e "${DIM}Ctrl-C to stop.${RESET}\n"
+
+# ── File tail mode ────────────────────────────────────────────────────────────
+if [[ -n "$FILE" ]]; then
+    if [[ ! -f "$FILE" ]]; then
+        echo -e "${YELLOW}alertwatch: file not found yet — waiting for it to appear...${RESET}"
+        while [[ ! -f "$FILE" ]]; do sleep 1; done
+        echo -e "${GREEN}File appeared: $FILE${RESET}"
+    fi
+
+    tail -F -n 0 "$FILE" 2>/dev/null | while IFS= read -r line; do
+        if echo "$line" | grep -qE "${grep_args[@]}" -- "$PATTERN" 2>/dev/null; then
+            [[ $INVERT -eq 0 ]] && matched "$line"
+        else
+            [[ $INVERT -eq 1 ]] && matched "$line"
+        fi
+        [[ $QUIET -eq 0 ]] && echo "$line"
+    done
+    exit 0
+fi
+
+# ── Command poll mode ────────────────────────────────────────────────────────
+last_state=""
+while true; do
+    output=$(eval "$CMD" 2>&1)
+    matched_now=0
+    while IFS= read -r line; do
+        if echo "$line" | grep -qE "${grep_args[@]}" -- "$PATTERN" 2>/dev/null; then
+            matched_now=1
+        fi
+    done <<< "$output"
+
+    if [[ $INVERT -eq 1 ]]; then
+        [[ $matched_now -eq 0 ]] && state="nomatch" || state="match"
+    else
+        [[ $matched_now -eq 1 ]] && state="match" || state="nomatch"
+    fi
+
+    # Only fire on state change (not on every poll)
+    if [[ "$state" == "match" && "$last_state" != "match" ]]; then
+        matched "$(echo "$output" | grep -E "${grep_args[@]}" -- "$PATTERN" | head -1)"
+    fi
+    last_state="$state"
+
+    ts=$(date '+%H:%M:%S')
+    [[ $QUIET -eq 0 ]] && \
+        printf "\r${DIM}%s  state=%s${RESET}  " "$ts" "$state"
+
+    sleep "$INTERVAL"
+done

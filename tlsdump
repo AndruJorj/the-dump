@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""tlsdump — show TLS handshake details: protocol, cipher, cert chain. Zero deps."""
+import sys, ssl, socket, datetime, argparse, json as _json
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; YELLOW="\033[33m"; CYAN="\033[36m"
+
+GOOD_PROTOS  = {"TLSv1.3", "TLSv1.2"}
+BAD_PROTOS   = {"TLSv1", "TLSv1.1", "SSLv3", "SSLv2"}
+WEAK_CIPHERS = {"RC4", "DES", "3DES", "EXPORT", "NULL", "anon", "MD5"}
+
+def grade_cipher(name):
+    name_up = name.upper()
+    for weak in WEAK_CIPHERS:
+        if weak.upper() in name_up:
+            return "WEAK"
+    if "AESGCM" in name_up or "CHACHA20" in name_up or "AES_256" in name_up:
+        return "STRONG"
+    return "OK"
+
+def grade_protocol(proto):
+    if proto in GOOD_PROTOS:  return "GOOD"
+    if proto in BAD_PROTOS:   return "WEAK"
+    return "OK"
+
+def dump_host(host, port, timeout, no_verify, show_raw):
+    ctx = ssl.create_default_context()
+    if no_verify:
+        ctx.check_hostname = False
+        ctx.verify_mode    = ssl.CERT_NONE
+
+    t0 = __import__("time").monotonic()
+    try:
+        raw_sock = socket.create_connection((host, port), timeout=timeout)
+        conn     = ctx.wrap_socket(raw_sock, server_hostname=host)
+    except ssl.SSLCertVerificationError as e:
+        return {"error": f"cert verification failed: {e.reason}"}
+    except (ssl.SSLError, OSError, socket.timeout) as e:
+        return {"error": str(e)}
+
+    elapsed = (__import__("time").monotonic() - t0) * 1000
+    cert    = conn.getpeercert()
+    proto   = conn.version()
+    cipher  = conn.cipher()
+    chain   = conn.get_peer_cert_chain() if hasattr(conn, "get_peer_cert_chain") else []
+    conn.close()
+
+    fmt = "%b %d %H:%M:%S %Y %Z"
+    not_after_str  = cert.get("notAfter","")
+    not_before_str = cert.get("notBefore","")
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    try:
+        not_after = datetime.datetime.strptime(not_after_str, fmt)\
+                        .replace(tzinfo=datetime.timezone.utc)
+        days_left = (not_after - now).days
+    except Exception:
+        not_after = None; days_left = None
+
+    try:
+        not_before = datetime.datetime.strptime(not_before_str, fmt)\
+                         .replace(tzinfo=datetime.timezone.utc)
+    except Exception:
+        not_before = None
+
+    subject  = dict(x[0] for x in cert.get("subject", []))
+    issuer   = dict(x[0] for x in cert.get("issuer", []))
+    sans     = [v for t, v in cert.get("subjectAltName",[]) if t=="DNS"]
+    key_bits = cert.get("subjectPublicKeyInfo", {}).get("public_key_size") if show_raw else None
+
+    return {
+        "host":       host, "port": port,
+        "tls_version":proto,  "tls_grade": grade_protocol(proto),
+        "cipher":     cipher[0] if cipher else "?",
+        "cipher_bits":cipher[2] if cipher and len(cipher)>2 else "?",
+        "cipher_grade": grade_cipher(cipher[0] if cipher else ""),
+        "handshake_ms": round(elapsed, 1),
+        "cn":         subject.get("commonName","?"),
+        "org":        subject.get("organizationName","?"),
+        "issuer_cn":  issuer.get("commonName","?"),
+        "issuer_org": issuer.get("organizationName","?"),
+        "not_before": str(not_before)[:19] if not_before else "?",
+        "not_after":  str(not_after)[:19]  if not_after  else "?",
+        "days_left":  days_left,
+        "sans":       sans,
+        "error":      None,
+    }
+
+def print_result(r, host):
+    if r.get("error"):
+        print(f"\n  {RED}✘  {host}: {r['error']}{RESET}\n"); return
+
+    tls_col  = GREEN if r["tls_grade"]=="GOOD" else (YELLOW if r["tls_grade"]=="OK" else RED)
+    cip_col  = GREEN if r["cipher_grade"]=="STRONG" else (YELLOW if r["cipher_grade"]=="OK" else RED)
+
+    days = r["days_left"]
+    if days is None:      cert_col, cert_str = DIM, "unknown"
+    elif days < 0:        cert_col, cert_str = RED,    f"EXPIRED {abs(days)}d ago"
+    elif days < 14:       cert_col, cert_str = RED,    f"{days}d remaining"
+    elif days < 30:       cert_col, cert_str = YELLOW, f"{days}d remaining"
+    else:                 cert_col, cert_str = GREEN,  f"{days}d remaining"
+
+    print(f"\n{BOLD}tlsdump{RESET}  {CYAN}{host}:{r['port']}{RESET}  "
+          f"{DIM}{r['handshake_ms']}ms handshake{RESET}\n")
+
+    rows = [
+        ("Protocol",  f"{tls_col}{BOLD}{r['tls_version']}{RESET}  "
+                      f"{DIM}({r['tls_grade']}){RESET}"),
+        ("Cipher",    f"{cip_col}{r['cipher']}{RESET}  "
+                      f"{DIM}{r['cipher_bits']} bits  ({r['cipher_grade']}){RESET}"),
+        ("Cert CN",   f"{BOLD}{r['cn']}{RESET}"),
+        ("Issued by", f"{r['issuer_cn']}  {DIM}({r['issuer_org']}){RESET}"),
+        ("Valid from",f"{DIM}{r['not_before']}{RESET}"),
+        ("Expires",   f"{cert_col}{r['not_after']}  {cert_str}{RESET}"),
+    ]
+    for label, val in rows:
+        print(f"  {BOLD}{label:<12}{RESET}  {val}")
+
+    if r["sans"]:
+        shown = r["sans"][:6]
+        extra = f" … +{len(r['sans'])-6} more" if len(r["sans"])>6 else ""
+        print(f"  {BOLD}{'SANs':<12}{RESET}  {DIM}{', '.join(shown)}{extra}{RESET}")
+    print()
+
+def main():
+    p = argparse.ArgumentParser(
+        description="tlsdump — inspect TLS connection details for a host",
+        epilog="Examples:\n  tlsdump example.com\n  tlsdump --port 8443 api.example.com\n  tlsdump --json a.com b.com | python3 -m json.tool")
+    p.add_argument("hosts",        nargs="+")
+    p.add_argument("--port","-p",  type=int, default=443)
+    p.add_argument("--timeout",    type=float, default=8.0)
+    p.add_argument("--no-verify",  action="store_true")
+    p.add_argument("--json",       action="store_true")
+    p.add_argument("--raw",        action="store_true", help="include raw cert fields")
+    args = p.parse_args()
+
+    results = []
+    for host in args.hosts:
+        port = args.port
+        if ":" in host:
+            h, _, ps = host.partition(":")
+            try: host, port = h, int(ps)
+            except ValueError: pass
+        r = dump_host(host, port, args.timeout, args.no_verify, args.raw)
+        results.append(r)
+
+    if args.json:
+        print(_json.dumps(results, indent=2))
+        sys.exit(1 if any(r.get("error") for r in results) else 0)
+
+    for r, host in zip(results, args.hosts):
+        print_result(r, host)
+
+    sys.exit(1 if any(r.get("error") for r in results) else 0)
+
+if __name__ == "__main__":
+    main()

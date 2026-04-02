@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""coinflip — flip a coin with a tiny ASCII animation."""
+import random, time, sys, shutil
+
+FRAMES_EDGE = [
+    "   .-----.",
+    "  /       \\",
+    " |   ---   |",
+    "  \\       /",
+    "   '-----'",
+]
+
+HEADS = [
+    "   .-----.",
+    "  /  \\O/  \\",
+    " |    |    |",
+    "  \\   |   /",
+    "   '-----'",
+]
+
+TAILS = [
+    "   .-----.",
+    "  /  ___  \\",
+    " | (_____)  |",
+    "  \\       /",
+    "   '-----'",
+]
+
+SPIN = [
+    ["    _____    ", "   /     \\   ", "  |  |||  |  ", "   \\_____/   "],
+    ["    _____    ", "   |     |   ", "   |-----|   ", "   |_____|   "],
+    ["    _____    ", "   /     \\   ", "  | |   | |  ", "   \\_____/   "],
+    ["   ._____.", "   |     |  ", "   |     |  ", "   |_____|  "],
+]
+
+def clear_lines(n):
+    for _ in range(n):
+        sys.stdout.write("\033[1A\033[2K")
+
+def show_frame(frame, label=""):
+    for line in frame:
+        print(f"  {line}")
+    if label:
+        print(f"\n  {label}")
+    sys.stdout.flush()
+
+def animate():
+    spins = 10 + random.randint(0, 6)
+    printed = 0
+    for i in range(spins):
+        frame = SPIN[i % len(SPIN)]
+        if printed:
+            clear_lines(printed + 1)
+        show_frame(frame)
+        printed = len(frame)
+        delay = 0.06 + (i / spins) * 0.12   # slow down near end
+        time.sleep(delay)
+    if printed:
+        clear_lines(printed + 1)
+
+def main():
+    bias = None
+    if "--heads" in sys.argv: bias = "heads"
+    if "--tails" in sys.argv: bias = "tails"
+    times = 1
+    for a in sys.argv[1:]:
+        if a.isdigit(): times = min(int(a), 20)
+
+    if "--help" in sys.argv or "-h" in sys.argv:
+        print("coinflip [N] [--heads|--tails]")
+        print("  N: how many flips (default 1, max 20)")
+        sys.exit(0)
+
+    heads_count = tails_count = 0
+    for flip in range(times):
+        if times > 1:
+            print(f"\n  ── Flip {flip+1}/{times} ──")
+        print()
+        animate()
+        result = bias if bias else random.choice(["heads", "tails"])
+        art    = HEADS if result == "heads" else TAILS
+        colour = "\033[33m" if result == "heads" else "\033[36m"
+        reset  = "\033[0m"; bold = "\033[1m"
+        print(f"\n{colour}")
+        show_frame(art)
+        print(f"{reset}  {bold}{colour}{result.upper()}{reset}\n")
+        if result == "heads": heads_count += 1
+        else: tails_count += 1
+        if flip < times - 1:
+            time.sleep(0.4)
+
+    if times > 1:
+        print(f"\033[1m  Results: {heads_count}× HEADS  {tails_count}× TAILS\033[0m\n")
+
+if __name__ == "__main__":
+    main()

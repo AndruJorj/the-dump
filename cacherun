@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# cacherun — cache a command's stdout for a configurable TTL.
+#            Subsequent runs within the TTL return the cached output instantly.
+# Deps: bash, sha256sum or md5sum (both stdlib on Linux/macOS)
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"
+
+CACHE_DIR="${CACHERUN_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/cacherun}"
+TTL_DEFAULT="5m"
+
+usage() {
+    cat <<EOF
+cacherun — cache command output for a configurable TTL
+
+Usage:
+  cacherun [OPTIONS] COMMAND [ARGS...]
+  cacherun --ttl 1h curl https://api.example.com
+  cacherun --ttl 30s ./slow-script.sh
+  cacherun --clear             Remove all cached entries
+  cacherun --list              List cached entries with ages
+
+Options:
+  --ttl DURATION   Cache lifetime: Ns / Nm / Nh / Nd (default: ${TTL_DEFAULT})
+  --clear          Remove all cache entries
+  --list           List all cached entries
+  --invalidate     Delete cache for this specific command and run fresh
+  --key KEY        Use a custom cache key instead of the command hash
+  --quiet,-q       Don't print cache-hit/miss info to stderr
+  -h, --help       This help
+
+Cache dir: $CACHE_DIR
+
+Examples:
+  cacherun --ttl 5m curl https://wttr.in/?format=1
+  cacherun --ttl 1h cat /proc/cpuinfo
+  cacherun --ttl 10s -- ls -la /tmp
+  cacherun --invalidate -- curl https://api.example.com/data
+EOF
+    exit 0
+}
+
+# ── Parse TTL string → seconds ────────────────────────────────────────────────
+parse_ttl() {
+    local s="${1:-5m}"
+    s="${s,,}"
+    local n="${s//[^0-9]/}"
+    local u="${s//[0-9]/}"
+    [[ -z "$n" ]] && n=5
+    case "$u" in
+        s|sec)   echo $(( n )) ;;
+        m|min)   echo $(( n * 60 )) ;;
+        h|hr)    echo $(( n * 3600 )) ;;
+        d|day)   echo $(( n * 86400 )) ;;
+        *)       echo $(( n * 60 )) ;;  # default: minutes
+    esac
+}
+
+TTL="$TTL_DEFAULT"; CLEAR=0; LIST=0; INVALIDATE=0; QUIET=0; CUSTOM_KEY=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --ttl)        TTL="$2";        shift 2 ;;
+        --clear)      CLEAR=1;         shift ;;
+        --list)       LIST=1;          shift ;;
+        --invalidate) INVALIDATE=1;    shift ;;
+        --key)        CUSTOM_KEY="$2"; shift 2 ;;
+        --quiet|-q)   QUIET=1;         shift ;;
+        -h|--help)    usage ;;
+        --)           shift; break ;;
+        -*)           echo "cacherun: unknown option '$1'. Try --help." >&2; exit 1 ;;
+        *)            break ;;
+    esac
+done
+
+# ── Maintenance commands ────────────────────────────────────────────────────
+mkdir -p "$CACHE_DIR"
+
+if [[ $CLEAR -eq 1 ]]; then
+    n=$(ls "$CACHE_DIR" 2>/dev/null | wc -l)
+    rm -rf "${CACHE_DIR:?}"/*
+    echo -e "${GREEN}✔  Cleared ${n} cache entries.${RESET}"
+    exit 0
+fi
+
+if [[ $LIST -eq 1 ]]; then
+    echo -e "\n${BOLD}cacherun cache${RESET}  ${DIM}${CACHE_DIR}${RESET}\n"
+    now=$(date +%s)
+    shopt -s nullglob
+    for meta in "$CACHE_DIR"/*.meta; do
+        [[ -f "$meta" ]] || continue
+        key_file="${meta%.meta}.key"
+        data_file="${meta%.meta}.out"
+        cmd_str=$(cat "$key_file" 2>/dev/null || echo "?")
+        age_ts=$(stat -c %Y "$data_file" 2>/dev/null || echo 0)
+        age=$(( now - age_ts ))
+        size=$(wc -c < "$data_file" 2>/dev/null || echo 0)
+        [[ $age -lt 60 ]]    && age_str="${age}s"
+        [[ $age -ge 60 ]]    && age_str="$(( age/60 ))m"
+        [[ $age -ge 3600 ]]  && age_str="$(( age/3600 ))h"
+        printf "  ${DIM}%-8s${RESET}  ${DIM}%-6s bytes${RESET}  %s\n" \
+               "$age_str" "$size" "${cmd_str:0:60}"
+    done
+    echo ""
+    exit 0
+fi
+
+if [[ $# -eq 0 ]]; then
+    echo "cacherun: no command given. Try --help." >&2; exit 1
+fi
+
+# ── Compute cache key ─────────────────────────────────────────────────────────
+CMD_STR="$*"
+TTL_SECS=$(parse_ttl "$TTL")
+
+if [[ -n "$CUSTOM_KEY" ]]; then
+    KEY="$CUSTOM_KEY"
+else
+    if command -v sha256sum &>/dev/null; then
+        KEY=$(echo "$CMD_STR" | sha256sum | cut -c1-16)
+    elif command -v md5sum &>/dev/null; then
+        KEY=$(echo "$CMD_STR" | md5sum | cut -c1-16)
+    else
+        KEY=$(echo "$CMD_STR" | cksum | cut -d' ' -f1)
+    fi
+fi
+
+OUT_FILE="$CACHE_DIR/${KEY}.out"
+KEY_FILE="$CACHE_DIR/${KEY}.key"
+META_FILE="$CACHE_DIR/${KEY}.meta"
+
+# ── Invalidate ────────────────────────────────────────────────────────────────
+if [[ $INVALIDATE -eq 1 ]]; then
+    rm -f "$OUT_FILE" "$KEY_FILE" "$META_FILE"
+    [[ $QUIET -eq 0 ]] && echo -e "${YELLOW}cacherun: cache invalidated for: ${CMD_STR:0:60}${RESET}" >&2
+fi
+
+# ── Cache hit? ────────────────────────────────────────────────────────────────
+if [[ -f "$OUT_FILE" ]]; then
+    age=$(( $(date +%s) - $(stat -c %Y "$OUT_FILE" 2>/dev/null || echo 0) ))
+    if [[ $age -lt $TTL_SECS ]]; then
+        remaining=$(( TTL_SECS - age ))
+        [[ $QUIET -eq 0 ]] && \
+            echo -e "${DIM}cacherun: cache hit (${age}s old, TTL=${TTL}, ${remaining}s remaining)${RESET}" >&2
+        cat "$OUT_FILE"
+        exit 0
+    fi
+fi
+
+# ── Cache miss — run command ──────────────────────────────────────────────────
+[[ $QUIET -eq 0 ]] && \
+    echo -e "${DIM}cacherun: cache miss — running: ${CMD_STR:0:60}${RESET}" >&2
+
+TMP=$(mktemp)
+"$@" > "$TMP"
+rc=$?
+
+if [[ $rc -eq 0 ]]; then
+    mv "$TMP" "$OUT_FILE"
+    echo "$CMD_STR" > "$KEY_FILE"
+    echo "ttl=$TTL_SECS cached=$(date +%s)" > "$META_FILE"
+    [[ $QUIET -eq 0 ]] && \
+        echo -e "${GREEN}cacherun: cached (TTL=${TTL}).${RESET}" >&2
+    cat "$OUT_FILE"
+else
+    rm -f "$TMP"
+    [[ $QUIET -eq 0 ]] && \
+        echo -e "${RED}cacherun: command failed (exit ${rc}) — not cached.${RESET}" >&2
+    exit $rc
+fi

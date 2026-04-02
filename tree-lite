@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""tree-lite — print a directory tree with optional sizes. No 'tree' binary needed."""
+import sys, os, argparse, stat
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+BLUE="\033[34m"; CYAN="\033[36m"; GREEN="\033[32m"; YELLOW="\033[33m"
+
+DEFAULT_IGNORE = {".git",".svn","node_modules","__pycache__",".cache",
+                  ".tox",".venv","venv","dist","build",".next","target"}
+
+def human(n):
+    for u in ("B","K","M","G","T"):
+        if n < 1024: return f"{n:.0f}{u}" if u=="B" else f"{n:.1f}{u}"
+        n /= 1024
+    return f"{n:.1f}P"
+
+def colour_name(name, is_dir, is_link, size=0):
+    if is_link:  return f"{CYAN}{name}{RESET}"
+    if is_dir:   return f"{BLUE}{BOLD}{name}{RESET}"
+    if size > 10*1024**2: return f"{YELLOW}{name}{RESET}"
+    ext = os.path.splitext(name)[1].lower()
+    if ext in (".py",".sh",".rb",".go",".rs",".c",".cpp",".js",".ts"):
+        return f"{GREEN}{name}{RESET}"
+    return name
+
+def tree(root, prefix="", depth=0, max_depth=None, show_hidden=False,
+         show_size=False, dirs_only=False, ignore=None,
+         counts=None, pattern=None):
+
+    if counts is None:
+        counts = {"files": 0, "dirs": 0, "size": 0}
+
+    if max_depth is not None and depth >= max_depth:
+        return counts
+
+    try:
+        entries = sorted(os.scandir(root), key=lambda e: (not e.is_dir(), e.name.lower()))
+    except PermissionError:
+        print(f"{prefix}  {DIM}[permission denied]{RESET}")
+        return counts
+
+    visible = []
+    for e in entries:
+        if not show_hidden and e.name.startswith("."): continue
+        if ignore and e.name in ignore: continue
+        if dirs_only and not e.is_dir(follow_symlinks=False): continue
+        if pattern and not _match(e.name, pattern): continue
+        visible.append(e)
+
+    for i, e in enumerate(visible):
+        is_last  = i == len(visible) - 1
+        branch   = "└── " if is_last else "├── "
+        ext_pre  = "    " if is_last else "│   "
+        is_dir   = e.is_dir(follow_symlinks=False)
+        is_link  = e.is_symlink()
+
+        try:
+            st   = e.stat(follow_symlinks=False)
+            size = st.st_size
+        except OSError:
+            size = 0
+
+        name_col = colour_name(e.name, is_dir, is_link, size)
+        suffix   = "/" if is_dir and not is_link else ""
+        link_str = f" → {os.readlink(e.path)}" if is_link else ""
+        size_str = f"  {DIM}{human(size)}{RESET}" if show_size and not is_dir else ""
+
+        print(f"{prefix}{branch}{name_col}{suffix}{link_str}{size_str}")
+
+        if is_dir and not is_link:
+            counts["dirs"] += 1
+            tree(e.path, prefix + ext_pre, depth+1, max_depth, show_hidden,
+                 show_size, dirs_only, ignore, counts, pattern)
+        else:
+            counts["files"] += 1
+            counts["size"]  += size
+
+    return counts
+
+def _match(name, pattern):
+    import fnmatch
+    return fnmatch.fnmatch(name, pattern)
+
+def main():
+    p = argparse.ArgumentParser(
+        description="tree-lite — directory tree with sizes",
+        epilog="Examples:\n  tree-lite\n  tree-lite src/ --depth 3\n  tree-lite --dirs-only --size\n  tree-lite --pattern '*.py'")
+    p.add_argument("path",           nargs="?", default=".", help="root directory (default .)")
+    p.add_argument("--depth","-d",   type=int,  default=None, help="max depth (default unlimited)")
+    p.add_argument("--size","-s",    action="store_true",      help="show file sizes")
+    p.add_argument("--all","-a",     action="store_true",      help="show hidden files")
+    p.add_argument("--dirs-only",    action="store_true",      help="show only directories")
+    p.add_argument("--no-ignore",    action="store_true",      help="don't skip node_modules, .git, etc.")
+    p.add_argument("--ignore","-i",  action="append", default=[],
+                   help="additional directory names to ignore (repeatable)")
+    p.add_argument("--pattern",      default=None,             help="show only files matching glob pattern")
+    p.add_argument("--summary",      action="store_true",      help="show only the summary line")
+    args = p.parse_args()
+
+    root = os.path.abspath(args.path)
+    if not os.path.isdir(root):
+        print(f"tree-lite: not a directory: {args.path}", file=sys.stderr); sys.exit(1)
+
+    ignore = set() if args.no_ignore else set(DEFAULT_IGNORE)
+    ignore.update(args.ignore)
+
+    print(f"{BLUE}{BOLD}{os.path.basename(root) or root}/{RESET}")
+
+    if not args.summary:
+        counts = tree(root, prefix="", depth=0, max_depth=args.depth,
+                      show_hidden=args.all, show_size=args.size,
+                      dirs_only=args.dirs_only, ignore=ignore,
+                      pattern=args.pattern)
+    else:
+        counts = {"files": 0, "dirs": 0, "size": 0}
+        for dirpath, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in ignore and (args.all or not d.startswith("."))]
+            counts["dirs"] += len(dirs)
+            counts["files"] += len(files)
+            for f in files:
+                try: counts["size"] += os.path.getsize(os.path.join(dirpath, f))
+                except OSError: pass
+
+    total_size = f"  {human(counts['size'])}" if args.size or args.summary else ""
+    print(f"\n{DIM}{counts['dirs']} dir(s), {counts['files']} file(s){total_size}{RESET}")
+
+if __name__ == "__main__":
+    main()

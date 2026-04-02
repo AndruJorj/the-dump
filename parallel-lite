@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# parallel-lite — run commands in parallel with buffered output (no interleaving).
+# Reads commands from stdin (one per line) or a file.
+# Zero deps: pure bash + wait/jobs.
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; YELLOW="\033[33m"; CYAN="\033[36m"
+
+usage() {
+    cat <<EOF
+parallel-lite — run commands in parallel with buffered output
+
+Usage:
+  cat commands.txt | parallel-lite [OPTIONS]
+  parallel-lite [OPTIONS] < jobs.txt
+  parallel-lite [OPTIONS] --cmd 'echo {}' < items.txt
+
+Options:
+  -j, --jobs N       Max parallel jobs (default: number of CPUs)
+  --cmd TEMPLATE     Command template; {} is replaced with each input line
+  --dry-run          Print commands without running them
+  --halt-on-error    Stop submitting new jobs if any job fails
+  --progress         Show job progress on stderr
+  --timeout N        Kill jobs running longer than N seconds
+  --tag              Prefix each output line with the command that produced it
+  -q, --quiet        Suppress per-job status lines
+  -h, --help         This help
+
+Examples:
+  cat urls.txt | parallel-lite -j4 --cmd 'curl -s {}'
+  printf 'a\nb\nc\n' | parallel-lite --cmd 'echo processed: {}'
+  parallel-lite -j2 --progress < jobs.txt
+  seq 1 20 | parallel-lite -j5 --cmd 'sleep {}; echo done {}'
+EOF
+    exit 0
+}
+
+# ── Defaults ─────────────────────────────────────────────────────────────────
+NJOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+CMD_TEMPLATE=""; DRY=0; HALT_ON_ERROR=0; PROGRESS=0; TIMEOUT=""; TAG=0; QUIET=0
+FILE=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -j[0-9]*)          NJOBS="${1#-j}";     shift ;;
+        -j|--jobs)         NJOBS="$2";         shift 2 ;;
+        --cmd)             CMD_TEMPLATE="$2";   shift 2 ;;
+        --dry-run)         DRY=1;               shift ;;
+        --halt-on-error)   HALT_ON_ERROR=1;     shift ;;
+        --progress)        PROGRESS=1;          shift ;;
+        --timeout)         TIMEOUT="$2";        shift 2 ;;
+        --tag)             TAG=1;               shift ;;
+        -q|--quiet)        QUIET=1;             shift ;;
+        -h|--help)         usage ;;
+        -*)  echo "parallel-lite: unknown option '$1'. Try --help." >&2; exit 1 ;;
+        *)   FILE="$1";    shift ;;
+    esac
+done
+
+TMPDIR_BASE=$(mktemp -d)
+trap "rm -rf $TMPDIR_BASE" EXIT
+
+running=0; submitted=0; succeeded=0; failed=0
+declare -A pids   # pid -> cmd
+declare -A tmps   # pid -> tmp output file
+halt=0
+
+# ── Reap finished jobs ───────────────────────────────────────────────────────
+reap() {
+    local any=0
+    for pid in "${!pids[@]}"; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid" 2>/dev/null
+            local rc=$?
+            local cmd="${pids[$pid]}"
+            local out="${tmps[$pid]}"
+
+            # Flush buffered output
+            if [[ -f "$out" ]]; then
+                if [[ $TAG -eq 1 ]]; then
+                    local tag_prefix="${cmd:0:20}"
+                    sed "s/^/[$tag_prefix] /" "$out"
+                else
+                    cat "$out"
+                fi
+                rm -f "$out"
+            fi
+
+            if [[ $rc -eq 0 ]]; then
+                succeeded=$((succeeded+1))
+                [[ $QUIET -eq 0 ]] && echo -e "${GREEN}✔${RESET} ${DIM}${cmd:0:60}${RESET}" >&2
+            else
+                failed=$((failed+1))
+                [[ $QUIET -eq 0 ]] && echo -e "${RED}✘ (exit $rc)${RESET} ${DIM}${cmd:0:60}${RESET}" >&2
+                [[ $HALT_ON_ERROR -eq 1 ]] && halt=1
+            fi
+
+            unset "pids[$pid]"
+            unset "tmps[$pid]"
+            running=$((running-1))
+            any=1
+        fi
+    done
+    return $((1 - any))
+}
+
+# ── Read input and dispatch ───────────────────────────────────────────────────
+input_src="${FILE:-/dev/stdin}"
+
+[[ $QUIET -eq 0 && $DRY -eq 0 ]] && \
+    echo -e "${BOLD}parallel-lite${RESET}  ${DIM}jobs=${NJOBS}${RESET}" >&2
+
+while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ $halt -eq 1 ]] && break
+
+    # Build the command
+    if [[ -n "$CMD_TEMPLATE" ]]; then
+        cmd="${CMD_TEMPLATE//\{\}/$line}"
+    else
+        cmd="$line"
+    fi
+
+    if [[ $DRY -eq 1 ]]; then
+        echo "$cmd"; continue
+    fi
+
+    # Wait for a slot
+    while [[ $running -ge $NJOBS ]]; do
+        sleep 0.05
+        reap
+    done
+
+    # Launch
+    submitted=$((submitted+1))
+    out="$TMPDIR_BASE/job_${submitted}.out"
+
+    if [[ -n "$TIMEOUT" ]]; then
+        (timeout "$TIMEOUT" bash -c "$cmd") > "$out" 2>&1 &
+    else
+        (bash -c "$cmd") > "$out" 2>&1 &
+    fi
+    pid=$!
+    pids[$pid]="$cmd"
+    tmps[$pid]="$out"
+    running=$((running+1))
+
+    [[ $PROGRESS -eq 1 ]] && \
+        printf "\r${DIM}submitted=%d running=%d done=%d fail=%d${RESET}  " \
+               "$submitted" "$running" "$succeeded" "$failed" >&2
+
+done < "$input_src"
+
+# ── Wait for all remaining jobs ───────────────────────────────────────────────
+while [[ $running -gt 0 ]]; do
+    sleep 0.05
+    reap
+    [[ $PROGRESS -eq 1 ]] && \
+        printf "\r${DIM}submitted=%d running=%d done=%d fail=%d${RESET}  " \
+               "$submitted" "$running" "$succeeded" "$failed" >&2
+done
+
+[[ $PROGRESS -eq 1 ]] && echo "" >&2
+
+if [[ $QUIET -eq 0 && $DRY -eq 0 ]]; then
+    col="$GREEN"; [[ $failed -gt 0 ]] && col="$RED"
+    echo -e "${DIM}─────────────────────────────${RESET}" >&2
+    echo -e "${col}${BOLD}${submitted} job(s): ${succeeded} succeeded, ${failed} failed${RESET}" >&2
+fi
+
+[[ $failed -gt 0 ]] && exit 1
+exit 0

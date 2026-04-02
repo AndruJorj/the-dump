@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# battwarn — warn (via desktop notification + terminal) when battery drops below a threshold.
+# Reads from /sys/class/power_supply. No external deps beyond notify-send (optional).
+
+THRESHOLD="${BATTWARN_THRESHOLD:-20}"
+INTERVAL="${BATTWARN_INTERVAL:-60}"   # seconds between checks
+CRITICAL="${BATTWARN_CRITICAL:-10}"
+RESET="\033[0m"; BOLD="\033[1m"; RED="\033[31m"; YELLOW="\033[33m"; GREEN="\033[32m"; DIM="\033[2m"
+
+usage() {
+    cat <<EOF
+battwarn — notify when battery is low
+
+Usage:
+  battwarn                  Start monitoring (default threshold: ${THRESHOLD}%)
+  battwarn --threshold N    Set low-battery % threshold (default 20)
+  battwarn --critical N     Set critical % threshold (default 10)
+  battwarn --interval N     Seconds between checks (default 60)
+  battwarn --once           Check once and exit (exit code 1 if low)
+  battwarn --status         Print current battery info and exit
+  battwarn -h|--help        This help
+
+Environment vars: BATTWARN_THRESHOLD, BATTWARN_CRITICAL, BATTWARN_INTERVAL
+EOF
+    exit 0
+}
+
+# ── Battery reading ──────────────────────────────────────────────────────────
+
+find_bat() {
+    for path in /sys/class/power_supply/BAT* /sys/class/power_supply/battery*; do
+        [[ -d "$path" ]] && echo "$path" && return
+    done
+    echo ""
+}
+
+bat_level() {
+    local bat="$1"
+    local cap_file="$bat/capacity"
+    [[ -f "$cap_file" ]] && cat "$cap_file" && return
+    # Fallback: calculate from energy_now / energy_full
+    local now full
+    now=$(cat "$bat/energy_now"  2>/dev/null || cat "$bat/charge_now"  2>/dev/null || echo 0)
+    full=$(cat "$bat/energy_full" 2>/dev/null || cat "$bat/charge_full" 2>/dev/null || echo 1)
+    echo $(( now * 100 / full ))
+}
+
+bat_status() {
+    local bat="$1"
+    cat "$bat/status" 2>/dev/null || echo "Unknown"
+}
+
+# ── Notify ───────────────────────────────────────────────────────────────────
+
+notify() {
+    local level="$1" pct="$2" status="$3" urgency="${4:-normal}"
+    local msg="Battery at ${pct}% (${status})"
+
+    # Terminal
+    local col="$YELLOW"
+    [[ "$urgency" == "critical" ]] && col="$RED"
+    echo -e "\n${col}${BOLD}⚡ battwarn: $msg${RESET}\n"
+
+    # Desktop notification
+    if command -v notify-send &>/dev/null; then
+        notify-send --urgency="$urgency" \
+                    --icon="battery-low" \
+                    "Battery Warning" "$msg" 2>/dev/null
+    fi
+    # Also try zenity as fallback
+    if ! command -v notify-send &>/dev/null && command -v zenity &>/dev/null; then
+        zenity --warning --title="Battery Warning" --text="$msg" --no-wrap 2>/dev/null &
+    fi
+}
+
+# ── Argument parsing ──────────────────────────────────────────────────────────
+
+ONCE=0; STATUS=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --threshold|-t) THRESHOLD="$2"; shift 2 ;;
+        --critical|-c)  CRITICAL="$2";  shift 2 ;;
+        --interval|-i)  INTERVAL="$2";  shift 2 ;;
+        --once)         ONCE=1;          shift   ;;
+        --status|-s)    STATUS=1;        shift   ;;
+        -h|--help)      usage ;;
+        *) echo "battwarn: unknown arg '$1'. Try --help." >&2; exit 1 ;;
+    esac
+done
+
+BAT=$(find_bat)
+if [[ -z "$BAT" ]]; then
+    echo -e "${YELLOW}battwarn: no battery found (desktop system?).${RESET}" >&2
+    exit 1
+fi
+
+if [[ $STATUS -eq 1 ]]; then
+    pct=$(bat_level "$BAT")
+    stat=$(bat_status "$BAT")
+    col="$GREEN"
+    [[ $pct -le $THRESHOLD ]] && col="$YELLOW"
+    [[ $pct -le $CRITICAL  ]] && col="$RED"
+    # Draw a tiny bar
+    filled=$(( pct * 20 / 100 ))
+    bar="${col}$(printf '█%.0s' $(seq 1 $filled))${DIM}$(printf '░%.0s' $(seq 1 $((20-filled))))${RESET}"
+    echo -e "${BOLD}Battery:${RESET} [$bar] ${col}${BOLD}${pct}%${RESET}  ${DIM}${stat}${RESET}"
+    echo -e "${DIM}Source: $BAT${RESET}"
+    exit 0
+fi
+
+check_once() {
+    local pct stat
+    pct=$(bat_level "$BAT")
+    stat=$(bat_status "$BAT")
+    # Don't warn if charging
+    if [[ "$stat" == "Charging" || "$stat" == "Full" ]]; then
+        return 0
+    fi
+    if [[ $pct -le $CRITICAL ]]; then
+        notify "critical" "$pct" "$stat" "critical"; return 1
+    elif [[ $pct -le $THRESHOLD ]]; then
+        notify "low" "$pct" "$stat" "normal"; return 1
+    fi
+    return 0
+}
+
+if [[ $ONCE -eq 1 ]]; then
+    check_once; exit $?
+fi
+
+# ── Daemon loop ───────────────────────────────────────────────────────────────
+echo -e "${BOLD}battwarn${RESET}  monitoring battery  "
+echo -e "${DIM}threshold=${THRESHOLD}%  critical=${CRITICAL}%  interval=${INTERVAL}s${RESET}"
+echo -e "${DIM}Ctrl-C to stop.${RESET}\n"
+
+last_notify_level=""
+while true; do
+    pct=$(bat_level "$BAT")
+    stat=$(bat_status "$BAT")
+    col="$GREEN"; [[ $pct -le $THRESHOLD ]] && col="$YELLOW"; [[ $pct -le $CRITICAL ]] && col="$RED"
+    printf "\r${col}⚡ %3d%%${RESET}  ${DIM}%s${RESET}  [%s]  " "$pct" "$stat" "$(date '+%H:%M:%S')"
+
+    if [[ "$stat" != "Charging" && "$stat" != "Full" ]]; then
+        if [[ $pct -le $CRITICAL && "$last_notify_level" != "critical" ]]; then
+            notify "critical" "$pct" "$stat" "critical"
+            last_notify_level="critical"
+        elif [[ $pct -le $THRESHOLD && $pct -gt $CRITICAL && "$last_notify_level" != "low" ]]; then
+            notify "low" "$pct" "$stat" "normal"
+            last_notify_level="low"
+        fi
+    else
+        last_notify_level=""
+    fi
+    sleep "$INTERVAL"
+done

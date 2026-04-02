@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""dedup-files — find duplicate files by SHA-256 content hash."""
+import sys, os, hashlib, argparse, collections, shutil
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+RED="\033[31m"; YELLOW="\033[33m"; GREEN="\033[32m"; CYAN="\033[36m"
+
+def human(n):
+    for u in ("B","KB","MB","GB","TB"):
+        if n < 1024: return f"{n:.1f} {u}"
+        n /= 1024
+    return f"{n:.1f} PB"
+
+def hash_file(path, chunk=65536):
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for blk in iter(lambda: f.read(chunk), b""):
+                h.update(blk)
+        return h.hexdigest()
+    except (OSError, PermissionError):
+        return None
+
+def walk(roots, min_size, max_size, exclude_dirs):
+    for root in roots:
+        for dirpath, dirs, files in os.walk(root):
+            # Prune excluded dirs
+            dirs[:] = [d for d in dirs
+                       if d not in exclude_dirs and
+                       not os.path.join(dirpath, d) in exclude_dirs]
+            for fname in files:
+                path = os.path.join(dirpath, fname)
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    continue
+                if min_size and size < min_size: continue
+                if max_size and size > max_size: continue
+                yield path, size
+
+def main():
+    p = argparse.ArgumentParser(description="dedup-files — find duplicate files by content")
+    p.add_argument("paths",        nargs="*", default=["."], help="directories to scan (default .)")
+    p.add_argument("--delete","-d",action="store_true",      help="delete all but the first copy of each duplicate group")
+    p.add_argument("--link","-l",  action="store_true",      help="replace duplicates with hard links to the first copy")
+    p.add_argument("--dry-run",    action="store_true",      help="show what would be deleted/linked without acting")
+    p.add_argument("--min-size",   default="1",              help="minimum file size (default 1B). Accepts: 100, 10KB, 1MB")
+    p.add_argument("--exclude","-x", action="append", default=[".git","node_modules","__pycache__",".cache"],
+                   help="directory names to exclude (repeatable)")
+    p.add_argument("--json",       action="store_true",      help="output as JSON")
+    p.add_argument("--quiet","-q", action="store_true",      help="suppress progress output")
+    args = p.parse_args()
+
+    def parse_size(s):
+        s = s.strip().upper()
+        mult = {"B":1,"KB":1024,"MB":1024**2,"GB":1024**3}
+        for suf, m in mult.items():
+            if s.endswith(suf):
+                return int(s[:-len(suf)]) * m
+        return int(s)
+
+    min_size = parse_size(args.min_size)
+
+    if not args.quiet:
+        print(f"\n{BOLD}dedup-files{RESET}  scanning {', '.join(args.paths)}\n")
+
+    # Phase 1: group by size (quick pre-filter)
+    by_size = collections.defaultdict(list)
+    total_scanned = 0
+    for path, size in walk(args.paths, min_size, None, set(args.exclude)):
+        by_size[size].append(path)
+        total_scanned += 1
+        if not args.quiet and total_scanned % 500 == 0:
+            sys.stderr.write(f"\r  scanning… {total_scanned} files")
+            sys.stderr.flush()
+
+    if not args.quiet:
+        sys.stderr.write(f"\r  {total_scanned} files scanned{' '*20}\n")
+
+    # Phase 2: hash files that share a size
+    by_hash = collections.defaultdict(list)
+    hashed  = 0
+    for size, paths in by_size.items():
+        if len(paths) < 2: continue
+        for path in paths:
+            digest = hash_file(path)
+            if digest:
+                by_hash[digest].append((path, size))
+            hashed += 1
+
+    # Phase 3: report duplicates
+    dup_groups = {h: files for h, files in by_hash.items() if len(files) > 1}
+
+    if args.json:
+        import json
+        out = []
+        for digest, files in sorted(dup_groups.items()):
+            out.append({
+                "hash":  digest[:16] + "…",
+                "size":  files[0][1],
+                "count": len(files),
+                "files": [f[0] for f in files],
+            })
+        print(json.dumps(out, indent=2))
+        return
+
+    if not dup_groups:
+        print(f"{GREEN}✔  No duplicates found.{RESET}\n")
+        return
+
+    wasted  = sum(files[0][1] * (len(files)-1) for files in dup_groups.values())
+    actions = 0
+
+    for digest, files in sorted(dup_groups.items(), key=lambda x: -x[1][0][1]):
+        size  = files[0][1]
+        count = len(files)
+        print(f"  {BOLD}{human(size)}{RESET}  {DIM}{digest[:12]}…{RESET}  "
+              f"{YELLOW}{count} copies{RESET}")
+        for i, (path, _) in enumerate(files):
+            marker = f"{GREEN}keep{RESET}" if i == 0 else f"{RED}dup {RESET}"
+            print(f"    [{marker}] {path}")
+
+            if i > 0:
+                if args.delete and not args.dry_run:
+                    try: os.remove(path); actions += 1
+                    except OSError as e: print(f"    {RED}error: {e}{RESET}")
+                elif args.link and not args.dry_run:
+                    try:
+                        os.remove(path)
+                        os.link(files[0][0], path)
+                        actions += 1
+                    except OSError as e: print(f"    {RED}error: {e}{RESET}")
+                elif args.dry_run and (args.delete or args.link):
+                    act = "delete" if args.delete else "link"
+                    print(f"    {YELLOW}  → dry-run: would {act}{RESET}")
+        print()
+
+    print(f"  {DIM}{'─'*40}{RESET}")
+    print(f"  {BOLD}{len(dup_groups)} duplicate group(s){RESET}  "
+          f"{RED}{human(wasted)} wasted{RESET}")
+
+    if args.dry_run:
+        act = "delete" if args.delete else ("link" if args.link else "")
+        if act:
+            print(f"  {YELLOW}dry-run: no files were {act}d{RESET}")
+    elif actions:
+        act = "deleted" if args.delete else "hard-linked"
+        print(f"  {GREEN}✔  {actions} file(s) {act}{RESET}")
+    elif not args.delete and not args.link:
+        print(f"  {DIM}Use --delete or --link to act on duplicates.{RESET}")
+    print()
+
+if __name__ == "__main__":
+    main()

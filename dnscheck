@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""dnscheck — quick DNS record lookup with coloured output. Zero deps beyond socket."""
+import socket, subprocess, sys, time, shutil, argparse, re, os
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+CYAN="\033[36m"; GREEN="\033[32m"; YELLOW="\033[33m"
+RED="\033[31m"; BLUE="\033[34m"; MAGENTA="\033[35m"
+
+RECORD_COLOUR = {
+    "A": GREEN, "AAAA": CYAN, "MX": YELLOW, "TXT": BLUE,
+    "NS": MAGENTA, "CNAME": GREEN, "SOA": DIM, "PTR": CYAN,
+    "SRV": YELLOW, "CAA": DIM,
+}
+
+def dig(domain, rtype, nameserver=None):
+    """Run dig and parse output. Falls back to host/nslookup if unavailable."""
+    cmd = ["dig", "+noall", "+answer", "+time=5", "+tries=2"]
+    if nameserver:
+        cmd.append(f"@{nameserver}")
+    cmd += [domain, rtype]
+
+    try:
+        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL,
+                                      timeout=10, text=True)
+        results = []
+        for line in out.splitlines():
+            line = line.strip()
+            if not line or line.startswith(";"):
+                continue
+            parts = line.split()
+            if len(parts) >= 5:
+                name, ttl, _, rec_type, *data = parts
+                results.append({
+                    "name": name, "ttl": ttl,
+                    "type": rec_type, "data": " ".join(data)
+                })
+        return results, None
+    except FileNotFoundError:
+        pass  # dig not available — fall through to socket
+    except subprocess.TimeoutExpired:
+        return [], "timeout"
+    except subprocess.CalledProcessError:
+        return [], None
+
+    # Fallback: Python socket for A/AAAA only
+    if rtype in ("A", "AAAA", "ANY"):
+        try:
+            family = socket.AF_INET6 if rtype == "AAAA" else socket.AF_INET
+            infos  = socket.getaddrinfo(domain, None, family)
+            results = [{
+                "name": domain, "ttl": "?",
+                "type": rtype if rtype != "ANY" else ("AAAA" if ":" in i[4][0] else "A"),
+                "data": i[4][0]
+            } for i in infos]
+            return results, None
+        except socket.gaierror as e:
+            return [], str(e)
+    return [], "dig not available for this record type"
+
+def reverse_dns(ip):
+    try:
+        return socket.gethostbyaddr(ip)[0]
+    except Exception:
+        return None
+
+def fmt_ttl(ttl_str):
+    try:
+        s = int(ttl_str)
+        if s < 60:     return f"{s}s"
+        if s < 3600:   return f"{s//60}m"
+        if s < 86400:  return f"{s//3600}h"
+        return f"{s//86400}d"
+    except ValueError:
+        return ttl_str
+
+def main():
+    p = argparse.ArgumentParser(description="dnscheck — quick DNS record lookup")
+    p.add_argument("domain",           help="domain to query")
+    p.add_argument("types",   nargs="*", default=["A","AAAA","MX","CNAME","NS","TXT"],
+                   help="record types (default: A AAAA MX CNAME NS TXT)")
+    p.add_argument("--server","-s",    default=None, help="nameserver to query (e.g. 8.8.8.8)")
+    p.add_argument("--reverse","-r",   action="store_true", help="also do reverse DNS on A/AAAA results")
+    p.add_argument("--all","-a",       action="store_true", help="query common record types")
+    p.add_argument("--json",           action="store_true")
+    p.add_argument("--short","-q",     action="store_true", help="show only data values")
+    args = p.parse_args()
+
+    domain = args.domain
+    if args.all:
+        types = ["A","AAAA","MX","NS","TXT","CNAME","SOA","PTR","SRV","CAA"]
+    else:
+        types = [t.upper() for t in args.types]
+
+    if not args.short:
+        ns_str = f" via {args.server}" if args.server else ""
+        print(f"\n{BOLD}dnscheck{RESET}  {CYAN}{domain}{RESET}{DIM}{ns_str}{RESET}\n")
+
+    all_results = []
+    cols = shutil.get_terminal_size().columns
+
+    for rtype in types:
+        t0 = time.monotonic()
+        records, err = dig(domain, rtype, args.server)
+        ms = (time.monotonic() - t0) * 1000
+
+        if args.json:
+            all_results.extend(records)
+            continue
+
+        col = RECORD_COLOUR.get(rtype, RESET)
+
+        if err and not records:
+            if not args.short:
+                print(f"  {col}{BOLD}{rtype:<6}{RESET}  {RED}{err}{RESET}")
+            continue
+
+        if not records:
+            if not args.short:
+                print(f"  {col}{BOLD}{rtype:<6}{RESET}  {DIM}(none){RESET}")
+            continue
+
+        for rec in records:
+            data = rec["data"]
+            ttl  = fmt_ttl(rec["ttl"])
+
+            if args.short:
+                print(data)
+                continue
+
+            # Extra annotation for known types
+            note = ""
+            if rtype == "MX":
+                # MX: priority domain
+                parts = data.split(None, 1)
+                if len(parts) == 2:
+                    note  = f"{YELLOW}priority={parts[0]}{RESET}"
+                    data  = parts[1]
+            elif rtype == "TXT":
+                data = data.strip('"').replace('" "','')
+                if "v=spf" in data.lower():  note = f"{GREEN}SPF{RESET}"
+                elif "v=dmarc" in data.lower(): note = f"{CYAN}DMARC{RESET}"
+                elif "v=dkim" in data.lower():  note = f"{BLUE}DKIM{RESET}"
+
+            data_disp = data[:cols-35] + ("…" if len(data) > cols-35 else "")
+            ms_str = f"{ms:.0f}ms" if len(records) == 1 else ""
+            print(f"  {col}{BOLD}{rtype:<6}{RESET}  {data_disp}  "
+                  f"{DIM}ttl={ttl}  {ms_str}{RESET}  {note}")
+
+            # Reverse DNS for IPs
+            if args.reverse and rtype in ("A","AAAA"):
+                rev = reverse_dns(data.split()[0])
+                if rev:
+                    print(f"  {DIM}{'':6}  ↳ {rev}{RESET}")
+
+    if args.json:
+        import json
+        print(json.dumps(all_results, indent=2))
+    elif not args.short:
+        print()
+
+if __name__ == "__main__":
+    main()

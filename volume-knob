@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""volume-knob — tiny always-on-top floating volume control.
+Left-click: toggle mute. Scroll wheel: ±5% volume. Right-click/Escape: quit.
+Deps: tkinter (stdlib) + pactl (PipeWire/PulseAudio) or amixer (ALSA).
+"""
+import tkinter as tk
+import subprocess, sys, threading, time, argparse, shutil
+
+RESET="\033[0m"
+
+def get_backend():
+    if shutil.which("pactl"):  return "pactl"
+    if shutil.which("amixer"): return "amixer"
+    return None
+
+def get_volume_mute(backend):
+    try:
+        if backend == "pactl":
+            out = subprocess.check_output(
+                ["pactl", "get-sink-volume", "@DEFAULT_SINK@"], text=True)
+            # "Volume: front-left: 65536 / 100% / ..."
+            import re
+            pcts = re.findall(r'(\d+)%', out)
+            vol  = int(pcts[0]) if pcts else 0
+            mute_out = subprocess.check_output(
+                ["pactl", "get-sink-mute", "@DEFAULT_SINK@"], text=True)
+            muted = "yes" in mute_out.lower()
+            return vol, muted
+        else:  # amixer
+            out = subprocess.check_output(
+                ["amixer", "get", "Master"], text=True)
+            import re
+            pct = re.search(r'\[(\d+)%\]', out)
+            vol = int(pct.group(1)) if pct else 0
+            muted = "[off]" in out.lower()
+            return vol, muted
+    except Exception:
+        return 50, False
+
+def set_volume(backend, vol):
+    vol = max(0, min(100, vol))
+    try:
+        if backend == "pactl":
+            subprocess.call(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{vol}%"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.call(["amixer", "set", "Master", f"{vol}%"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+def toggle_mute(backend):
+    try:
+        if backend == "pactl":
+            subprocess.call(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.call(["amixer", "set", "Master", "toggle"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+def vol_bar(vol, width=10):
+    filled = int(width * vol / 100)
+    return "█" * filled + "░" * (width - filled)
+
+def main():
+    p = argparse.ArgumentParser(description="volume-knob — floating volume control")
+    p.add_argument("--pos",     default="SW",  help="corner: NE NW SE SW (default SW)")
+    p.add_argument("--size",    default=14, type=int, help="font size (default 14)")
+    p.add_argument("--step",    default=5,  type=int, help="volume step %% (default 5)")
+    p.add_argument("--interval",default=1.5,type=float, help="poll interval (default 1.5)")
+    p.add_argument("--opacity", default=0.88, type=float)
+    args = p.parse_args()
+
+    backend = get_backend()
+    if not backend:
+        print("volume-knob: need pactl or amixer.", file=sys.stderr); sys.exit(1)
+
+    root = tk.Tk()
+    root.title("volume-knob")
+    root.overrideredirect(True)
+    root.attributes("-topmost", True)
+    try: root.attributes("-alpha", args.opacity)
+    except: pass
+    root.configure(bg="#1a1a1a")
+
+    lbl_vol  = tk.Label(root, text="",  fg="#ffffff", bg="#1a1a1a",
+                        font=("Monospace", args.size, "bold"), padx=8, pady=4)
+    lbl_bar  = tk.Label(root, text="",  fg="#44ff88", bg="#1a1a1a",
+                        font=("Monospace", args.size - 4), padx=8, pady=0)
+    lbl_vol.pack()
+    lbl_bar.pack()
+
+    current_vol  = [50]
+    current_mute = [False]
+
+    def update():
+        vol, muted = get_volume_mute(backend)
+        current_vol[0]  = vol
+        current_mute[0] = muted
+        if muted:
+            lbl_vol.configure(text=f"🔇 {vol:3d}%", fg="#ff4444")
+            lbl_bar.configure(text=vol_bar(0), fg="#444444")
+        else:
+            col = "#44ff88" if vol > 60 else ("#ffcc44" if vol > 30 else "#ff8844")
+            lbl_vol.configure(text=f"🔊 {vol:3d}%", fg="#ffffff")
+            lbl_bar.configure(text=vol_bar(vol), fg=col)
+
+    def poll():
+        while True:
+            root.after(0, update)
+            time.sleep(args.interval)
+
+    def on_scroll(e):
+        delta = args.step if e.delta > 0 or e.num == 4 else -args.step
+        new_vol = max(0, min(100, current_vol[0] + delta))
+        set_volume(backend, new_vol)
+        current_vol[0] = new_vol
+        root.after(50, update)
+
+    def on_click(e):
+        toggle_mute(backend)
+        time.sleep(0.08)
+        update()
+
+    _drag = {}
+    def on_press(e):  _drag["x"] = e.x; _drag["y"] = e.y
+    def on_drag(e):
+        root.geometry(f"+{root.winfo_x()+e.x-_drag['x']}+{root.winfo_y()+e.y-_drag['y']}")
+
+    for w in (lbl_vol, lbl_bar):
+        w.bind("<ButtonPress-1>",  on_click)
+        w.bind("<ButtonPress-2>",  on_press)
+        w.bind("<B2-Motion>",      on_drag)
+        w.bind("<ButtonPress-3>",  lambda e: root.destroy())
+        w.bind("<Button-4>",       on_scroll)
+        w.bind("<Button-5>",       on_scroll)
+        w.bind("<MouseWheel>",     on_scroll)
+
+    root.bind("<Escape>", lambda e: root.destroy())
+
+    def place():
+        root.update_idletasks()
+        w = root.winfo_reqwidth(); h = root.winfo_reqheight()
+        sw = root.winfo_screenwidth(); sh = root.winfo_screenheight()
+        m  = 10
+        pos = {"NE":(sw-w-m,m),"NW":(m,m),"SE":(sw-w-m,sh-h-40),"SW":(m,sh-h-40)}
+        x, y = pos.get(args.pos.upper(), (m, sh-h-40))
+        root.geometry(f"{w}x{h}+{x}+{y}")
+
+    update()
+    place()
+    threading.Thread(target=poll, daemon=True).start()
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()

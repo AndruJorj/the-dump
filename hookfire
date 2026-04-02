@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""hookfire — send HTTP webhooks and API requests from the shell. Zero deps."""
+import urllib.request, urllib.parse, urllib.error
+import sys, os, json, time, argparse, ssl, re
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; CYAN="\033[36m"; YELLOW="\033[33m"
+
+def status_col(code):
+    if code < 300: return GREEN
+    if code < 400: return YELLOW
+    return RED
+
+def pretty_json(text):
+    try:
+        obj = json.loads(text)
+        return json.dumps(obj, indent=2, ensure_ascii=False)
+    except Exception:
+        return text
+
+def main():
+    p = argparse.ArgumentParser(
+        description="hookfire — send webhooks and API requests from the shell",
+        epilog="""Examples:
+  hookfire https://hooks.slack.com/... --json '{"text":"deploy done"}'
+  hookfire PUT https://api.example.com/item/1 --data '{"status":"ok"}'
+  hookfire POST /endpoint --data @payload.json --header 'X-Token: abc'
+  hookfire https://httpbin.org/get
+  hookfire DELETE https://api.example.com/resource/42
+  hookfire --method PATCH api/v1/user --json '{"name":"new"}'
+""")
+    p.add_argument("args",   nargs="+",
+                   help="[METHOD] URL [key=value ...] (METHOD defaults to POST if body given, GET otherwise)")
+    p.add_argument("--json","-j",     default=None,
+                   help="JSON body string or @filepath")
+    p.add_argument("--data","-d",     default=None,
+                   help="raw body string or @filepath (sets Content-Type text/plain)")
+    p.add_argument("--form","-F",     action="append", default=[],
+                   help="form field key=value (application/x-www-form-urlencoded)")
+    p.add_argument("--header","-H",   action="append", default=[],
+                   help="extra header 'Name: Value' (repeatable)")
+    p.add_argument("--method","-X",   default=None,
+                   help="HTTP method override (GET POST PUT PATCH DELETE HEAD)")
+    p.add_argument("--timeout","-t",  type=float, default=15.0)
+    p.add_argument("--no-verify",     action="store_true")
+    p.add_argument("--silent","-s",   action="store_true",  help="suppress all output")
+    p.add_argument("--output","-o",   default=None)
+    p.add_argument("--retry","-r",    type=int, default=0,  help="retry N times on failure")
+    p.add_argument("--retry-delay",   type=float, default=2.0)
+    p.add_argument("--expect","-e",   type=int, default=None,
+                   help="expected HTTP status code; exit 1 if different")
+    opts = p.parse_args()
+
+    # ── Parse positional args: [METHOD] URL [key=value ...] ────────────────
+    pos   = opts.args
+    known_methods = {"GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS"}
+    url    = None
+    method = opts.method
+    inline_json = {}
+
+    i = 0
+    if pos and pos[0].upper() in known_methods:
+        if method is None: method = pos[0].upper()
+        i = 1
+    while i < len(pos):
+        arg = pos[i]
+        if arg.startswith("http") or arg.startswith("/"):
+            url = arg
+        elif "=" in arg:
+            k, _, v = arg.partition("=")
+            inline_json[k] = v
+        i += 1
+
+    if url is None:
+        print("hookfire: URL required. Try --help."); sys.exit(1)
+
+    # ── Build body ──────────────────────────────────────────────────────────
+    body    = None
+    headers = {}
+
+    if opts.json or inline_json:
+        raw = opts.json or "{}"
+        if raw.startswith("@"):
+            raw = open(raw[1:]).read()
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            data = {}
+        data.update(inline_json)
+        body = json.dumps(data, ensure_ascii=False).encode()
+        headers["Content-Type"] = "application/json"
+    elif opts.data:
+        raw = opts.data
+        if raw.startswith("@"):
+            raw = open(raw[1:]).read()
+        body = raw.encode()
+        headers["Content-Type"] = "text/plain"
+    elif opts.form:
+        fields = {}
+        for kv in opts.form:
+            k, _, v = kv.partition("=")
+            fields[k] = v
+        body = urllib.parse.urlencode(fields).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+
+    # Default method
+    if method is None:
+        method = "POST" if body else "GET"
+
+    # Extra headers
+    for h in opts.header:
+        k, _, v = h.partition(":")
+        headers[k.strip()] = v.strip()
+
+    headers.setdefault("User-Agent", "hookfire/1.0 (unixkit)")
+    if body:
+        headers.setdefault("Content-Length", str(len(body)))
+
+    ctx = ssl.create_default_context()
+    if opts.no_verify:
+        ctx.check_hostname = False
+        ctx.verify_mode    = ssl.CERT_NONE
+
+    def do_request():
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        t0  = time.monotonic()
+        try:
+            resp = urllib.request.urlopen(req, timeout=opts.timeout, context=ctx)
+            elapsed = (time.monotonic() - t0) * 1000
+            return resp.status, resp.reason, dict(resp.headers), resp.read(), elapsed
+        except urllib.error.HTTPError as e:
+            elapsed = (time.monotonic() - t0) * 1000
+            return e.code, e.reason, dict(e.headers) if e.headers else {}, e.read(), elapsed
+        except urllib.error.URLError as e:
+            raise RuntimeError(str(e.reason))
+
+    attempt = 0
+    while True:
+        try:
+            code, reason, resp_headers, resp_body, ms = do_request()
+            break
+        except RuntimeError as e:
+            attempt += 1
+            if attempt > opts.retry:
+                if not opts.silent:
+                    print(f"{RED}✘  Connection error: {e}{RESET}", file=sys.stderr)
+                sys.exit(1)
+            if not opts.silent:
+                print(f"{YELLOW}  Retry {attempt}/{opts.retry} in {opts.retry_delay}s…{RESET}",
+                      file=sys.stderr)
+            time.sleep(opts.retry_delay)
+
+    if not opts.silent:
+        col = status_col(code)
+        ct  = resp_headers.get("Content-Type", resp_headers.get("content-type",""))
+        print(f"\n{col}{BOLD}{code} {reason}{RESET}  {DIM}{ms:.0f} ms{RESET}")
+
+        if resp_body:
+            body_str = resp_body[:50_000].decode("utf-8", errors="replace")
+            if "json" in ct.lower():
+                print(pretty_json(body_str))
+            else:
+                print(body_str[:2000])
+
+        print()
+
+    if opts.output:
+        with open(opts.output, "wb") as f:
+            f.write(resp_body)
+        if not opts.silent:
+            print(f"{GREEN}✔  Saved to {opts.output}{RESET}")
+
+    if opts.expect and code != opts.expect:
+        if not opts.silent:
+            print(f"{RED}✘  Expected {opts.expect}, got {code}{RESET}", file=sys.stderr)
+        sys.exit(1)
+
+    sys.exit(0 if code < 400 else 1)
+
+if __name__ == "__main__":
+    main()

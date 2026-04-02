@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""crontab-peek — display crontab entries as human-readable descriptions."""
+import sys, os, re, subprocess, datetime, argparse
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; CYAN="\033[36m"; YELLOW="\033[33m"; RED="\033[31m"
+
+WEEKDAY_NAMES = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"]
+MONTH_NAMES   = ["","Jan","Feb","Mar","Apr","May","Jun",
+                  "Jul","Aug","Sep","Oct","Nov","Dec"]
+
+def parse_field(field, lo, hi, names=None):
+    """Parse a cron field (e.g. '*/5', '1-5', '1,3,5') into a list of ints."""
+    if field == "*": return list(range(lo, hi+1))
+    result = set()
+    for part in field.split(","):
+        if "/" in part:
+            rng, step = part.split("/", 1)
+            step = int(step)
+            if rng == "*": r = range(lo, hi+1, step)
+            else:
+                a, b = (int(x) for x in rng.split("-"))
+                r = range(a, b+1, step)
+            result.update(r)
+        elif "-" in part:
+            a, b = part.split("-",1)
+            result.update(range(int(a), int(b)+1))
+        elif part == "*":
+            result.update(range(lo, hi+1))
+        else:
+            # Handle name substitution
+            val = part
+            if names:
+                for i, name in enumerate(names):
+                    if name and val.lower() == name.lower():
+                        val = str(i)
+            result.add(int(val))
+    return sorted(result)
+
+def describe_field(field, lo, hi, unit_singular, unit_plural, names=None):
+    if field == "*": return f"every {unit_singular}"
+    if re.match(r'^\*/(\d+)$', field):
+        n = re.match(r'^\*/(\d+)$', field).group(1)
+        return f"every {n} {unit_plural if int(n)>1 else unit_singular}"
+
+    vals = parse_field(field, lo, hi, names)
+    if not vals: return field
+
+    if names:
+        labels = [names[v] if 0 <= v < len(names) and names[v] else str(v) for v in vals]
+    else:
+        labels = [str(v) for v in vals]
+
+    if len(labels) <= 4:
+        return ", ".join(labels)
+    return f"{labels[0]}–{labels[-1]} ({len(labels)} values)"
+
+def describe(minute, hour, dom, month, dow):
+    """Translate 5 cron fields into an English description."""
+    parts = []
+
+    # Special patterns
+    if minute == "*" and hour == "*" and dom == "*" and month == "*" and dow == "*":
+        return "every minute"
+    if minute == "0" and hour == "0" and dom == "*" and month == "*" and dow == "*":
+        return "daily at midnight"
+    if minute == "0" and dom == "*" and month == "*" and dow == "*":
+        h = describe_field(hour, 0, 23, "hour", "hours")
+        return f"hourly at :{minute.zfill(2)} {h}"
+
+    # Minute
+    m_desc = describe_field(minute, 0, 59, "minute", "minutes")
+    h_desc = describe_field(hour,   0, 23, "hour",   "hours")
+
+    if minute == "0":
+        time_str = f"on the hour"
+    elif re.match(r'^\d+$', minute) and re.match(r'^\d+$', hour):
+        h = int(hour); mi = int(minute)
+        am_pm = "AM" if h < 12 else "PM"
+        h12   = h % 12 or 12
+        time_str = f"at {h12}:{mi:02d} {am_pm}"
+    else:
+        time_str = f"at {h_desc}:{m_desc}"
+
+    # Day
+    if dom == "*" and dow == "*":
+        day_str = "every day"
+    elif dom != "*" and dow == "*":
+        day_str = f"on day {describe_field(dom, 1, 31, 'day','days')} of month"
+    elif dom == "*" and dow != "*":
+        day_str = f"on {describe_field(dow, 0, 6, 'day','days', WEEKDAY_NAMES)}"
+    else:
+        day_str = (f"on day {describe_field(dom,1,31,'day','days')} "
+                   f"or {describe_field(dow,0,6,'day','days',WEEKDAY_NAMES)}")
+
+    # Month
+    if month != "*":
+        month_str = f"in {describe_field(month, 1, 12, 'month','months', MONTH_NAMES)}"
+    else:
+        month_str = ""
+
+    return " ".join(filter(None, [time_str, day_str, month_str]))
+
+def next_runs(minute, hour, dom, month, dow, n=3):
+    """Compute next N run times (approximate — no DST handling)."""
+    now   = datetime.datetime.now().replace(second=0, microsecond=0)
+    runs  = []
+    check = now + datetime.timedelta(minutes=1)
+    limit = now + datetime.timedelta(days=366)
+
+    try:
+        mins   = parse_field(minute, 0, 59)
+        hours  = parse_field(hour,   0, 23)
+        months = parse_field(month,  1, 12)
+        doms   = parse_field(dom,    1, 31)
+        dows   = parse_field(dow,    0, 6)   # 0=Sun
+    except Exception:
+        return []
+
+    while check < limit and len(runs) < n:
+        match = (
+            check.month  in months and
+            (check.day   in doms or (dow != "*" and check.weekday() % 7 in dows)) and
+            check.hour   in hours and
+            check.minute in mins
+        )
+        if dow == "*": match = check.month in months and check.day in doms and \
+                               check.hour in hours and check.minute in mins
+        if dom == "*": match = check.month in months and \
+                               (check.weekday()+1) % 7 in dows and \
+                               check.hour in hours and check.minute in mins
+        if match:
+            runs.append(check)
+        check += datetime.timedelta(minutes=1)
+    return runs
+
+def parse_crontab(text):
+    entries = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        # Skip env var assignments
+        if re.match(r'^[A-Z_]+=', line):
+            continue
+        # Handle @reboot, @daily, etc.
+        if line.startswith("@"):
+            macro, _, cmd = line.partition(" ")
+            macros = {
+                "@reboot":"at reboot","@yearly":"once a year","@annually":"once a year",
+                "@monthly":"once a month","@weekly":"once a week",
+                "@daily":"daily at midnight","@midnight":"daily at midnight",
+                "@hourly":"every hour",
+            }
+            entries.append({"raw": line, "cmd": cmd.strip(),
+                            "desc": macros.get(macro, macro), "next": []})
+            continue
+        # Standard 5-field
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            continue
+        mn, hr, dom, mo, dow, cmd = parts
+        try:
+            desc = describe(mn, hr, dom, mo, dow)
+        except Exception:
+            desc = f"{mn} {hr} {dom} {mo} {dow}"
+        entries.append({
+            "raw":    line,
+            "fields": [mn, hr, dom, mo, dow],
+            "cmd":    cmd,
+            "desc":   desc,
+            "next":   [],
+        })
+    return entries
+
+def main():
+    p = argparse.ArgumentParser(description="crontab-peek — readable crontab viewer")
+    p.add_argument("--file","-f",   default=None, help="crontab file (default: current user's)")
+    p.add_argument("--next","-n",   action="store_true", help="show next 3 run times per job")
+    p.add_argument("--user","-u",   default=None, help="show crontab for another user (needs sudo)")
+    p.add_argument("--json",        action="store_true")
+    p.add_argument("--system","-s", action="store_true", help="show /etc/crontab instead")
+    args = p.parse_args()
+
+    if args.file:
+        try:
+            text = open(args.file).read()
+        except FileNotFoundError:
+            print(f"crontab-peek: file not found: {args.file}", file=sys.stderr); sys.exit(1)
+    elif args.system:
+        try: text = open("/etc/crontab").read()
+        except Exception as e: print(f"crontab-peek: {e}", file=sys.stderr); sys.exit(1)
+    else:
+        cmd = ["crontab", "-l"]
+        if args.user: cmd = ["sudo", "crontab", "-u", args.user, "-l"]
+        try:
+            text = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True)
+        except subprocess.CalledProcessError:
+            print(f"{YELLOW}crontab-peek: no crontab for this user.{RESET}"); sys.exit(0)
+        except FileNotFoundError:
+            print("crontab-peek: 'crontab' command not found.", file=sys.stderr); sys.exit(1)
+
+    entries = parse_crontab(text)
+
+    if args.next:
+        for e in entries:
+            if "fields" in e:
+                mn, hr, dom, mo, dow = e["fields"]
+                e["next"] = [str(r) for r in next_runs(mn, hr, dom, mo, dow)]
+
+    if args.json:
+        import json; print(json.dumps(entries, indent=2)); return
+
+    if not entries:
+        print(f"{DIM}(crontab is empty){RESET}"); return
+
+    print(f"\n{BOLD}crontab-peek{RESET}  {DIM}{len(entries)} job(s){RESET}\n")
+    for e in entries:
+        print(f"  {GREEN}{BOLD}{e['desc']}{RESET}")
+        print(f"  {DIM}{e['cmd'][:80]}{RESET}")
+        if args.next and e.get("next"):
+            for r in e["next"]:
+                print(f"  {CYAN}↳ {r}{RESET}")
+        print()
+
+if __name__ == "__main__":
+    main()

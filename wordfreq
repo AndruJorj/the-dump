@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""wordfreq — word frequency analysis of any text file or stdin."""
+import sys, re, collections, argparse, shutil, math
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+CYAN="\033[36m"; GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"
+
+STOP_WORDS = {
+    "the","a","an","and","or","but","in","on","at","to","for","of","with",
+    "by","from","is","was","are","were","be","been","being","have","has",
+    "had","do","does","did","will","would","could","should","may","might",
+    "it","its","this","that","these","those","i","you","he","she","we","they",
+    "me","him","her","us","them","my","your","his","our","their","not","no",
+    "as","if","so","up","out","about","into","than","then","when","where",
+    "who","which","what","how","all","any","each","some","such","also","just",
+    "more","most","other","own","same","there","here","after","before","over",
+    "between","through","because","while","although","however","therefore",
+}
+
+SPARK = "▁▂▃▄▅▆▇█"
+
+def spark_bar(count, max_count, width=20):
+    ratio  = count / max_count if max_count else 0
+    filled = max(1, int(ratio * width))
+    char   = SPARK[min(int(ratio * (len(SPARK)-1)), len(SPARK)-1)]
+    if ratio > 0.7:   col = RED
+    elif ratio > 0.4: col = YELLOW
+    elif ratio > 0.2: col = GREEN
+    else:             col = CYAN
+    return f"{col}{char * filled}{DIM}{'▁' * (width - filled)}{RESET}"
+
+def main():
+    p = argparse.ArgumentParser(description="wordfreq — word frequency analysis")
+    p.add_argument("file",            nargs="?", default="-", help="file to analyse (default: stdin)")
+    p.add_argument("-n","--top",      type=int,  default=25,  help="top N words (default 25)")
+    p.add_argument("--no-stop","-s",  action="store_true",    help="filter common stop words")
+    p.add_argument("--min-len",       type=int,  default=1,   help="minimum word length (default 1)")
+    p.add_argument("--min-count",     type=int,  default=1,   help="minimum occurrence count")
+    p.add_argument("--pattern","-p",  default=None,           help="only count words matching regex")
+    p.add_argument("--ignore-case","-i", action="store_true", default=True,
+                   help="case-insensitive (default: yes)")
+    p.add_argument("--chart","-c",    action="store_true",    help="also show bar chart")
+    p.add_argument("--json",          action="store_true",    help="output as JSON")
+    args = p.parse_args()
+
+    try:
+        src = sys.stdin if args.file == "-" else open(args.file, errors="replace")
+        text = src.read()
+        if args.file != "-": src.close()
+    except FileNotFoundError:
+        print(f"wordfreq: file not found: {args.file}", file=sys.stderr); sys.exit(1)
+
+    pat = re.compile(args.pattern) if args.pattern else None
+
+    words = re.findall(r"[a-zA-Z''\-]+", text)
+    if args.ignore_case:
+        words = [w.lower().strip("'-") for w in words]
+    else:
+        words = [w.strip("'-") for w in words]
+
+    words = [w for w in words if len(w) >= args.min_len and w]
+    if args.no_stop:
+        words = [w for w in words if w.lower() not in STOP_WORDS]
+    if pat:
+        words = [w for w in words if pat.search(w)]
+
+    counter  = collections.Counter(words)
+    filtered = [(w, c) for w, c in counter.most_common() if c >= args.min_count]
+    top      = filtered[:args.top]
+
+    if args.json:
+        import json
+        print(json.dumps({"total_words": len(words),
+                          "unique_words": len(counter),
+                          "top": [{"word": w, "count": c} for w, c in top]},
+                         indent=2))
+        return
+
+    total_words  = len(words)
+    unique_words = len(counter)
+    char_count   = len(text)
+    line_count   = text.count("\n")
+
+    print(f"\n{BOLD}wordfreq{RESET}  {DIM}{args.file}{RESET}\n")
+    print(f"  {DIM}characters: {char_count:,}   words: {total_words:,}   "
+          f"unique: {unique_words:,}   lines: {line_count:,}{RESET}\n")
+
+    if not top:
+        print("  (no words match the filter criteria)")
+        return
+
+    max_count = top[0][1]
+    max_word  = max(len(w) for w, _ in top)
+    cols      = shutil.get_terminal_size().columns
+
+    # Header
+    print(f"  {BOLD}{'WORD':<{max_word}}  {'COUNT':>7}  {'%':>5}  BAR{RESET}")
+    print(f"  {DIM}{'─' * max_word}  {'─'*7}  {'─'*5}  {'─'*20}{RESET}")
+
+    for w, c in top:
+        pct    = c / total_words * 100
+        bar    = spark_bar(c, max_count)
+        rank_c = RED if c == max_count else (YELLOW if c > max_count*0.5 else CYAN)
+        print(f"  {BOLD}{w:<{max_word}}{RESET}  "
+              f"{rank_c}{c:>7,}{RESET}  "
+              f"{DIM}{pct:>4.1f}%{RESET}  "
+              f"{bar}")
+
+    if len(filtered) > args.top:
+        print(f"\n  {DIM}… {len(filtered) - args.top:,} more words "
+              f"(use -n to show more){RESET}")
+    print()
+
+if __name__ == "__main__":
+    main()

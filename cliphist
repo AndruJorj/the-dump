@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# cliphist — save clipboard entries to a history file and interactively recall them.
+# Deps: xclip (X11) or wl-clipboard (Wayland). fzf for interactive mode (optional).
+
+HIST_FILE="${CLIPHIST_FILE:-$HOME/.cliphist}"
+MAX_ENTRIES="${CLIPHIST_MAX:-200}"
+SEP=$'\x00'   # null-byte separator between entries
+
+# Detect clipboard tool
+if [[ -n "$WAYLAND_DISPLAY" ]]; then
+    clip_read() { wl-paste 2>/dev/null; }
+    clip_write() { wl-copy 2>/dev/null; }
+    CLIP_TOOL="wl-clipboard"
+elif [[ -n "$DISPLAY" ]]; then
+    clip_read() { xclip -selection clipboard -o 2>/dev/null; }
+    clip_write() { xclip -selection clipboard -i 2>/dev/null; }
+    CLIP_TOOL="xclip"
+else
+    echo "cliphist: no DISPLAY or WAYLAND_DISPLAY set." >&2
+    exit 1
+fi
+
+usage() {
+    cat <<EOF
+cliphist — clipboard history manager
+
+Usage:
+  cliphist save          Append current clipboard to history
+  cliphist list          Print history (newest first)
+  cliphist pick          Interactively select an entry and copy to clipboard (needs fzf)
+  cliphist clear         Wipe the history file
+  cliphist -h|--help     Show this help
+
+History file: $HIST_FILE (max $MAX_ENTRIES entries)
+Clipboard:    $CLIP_TOOL
+EOF
+}
+
+cmd="${1:-save}"
+
+case "$cmd" in
+  save)
+    content=$(clip_read)
+    [[ -z "$content" ]] && { echo "cliphist: clipboard is empty."; exit 0; }
+
+    touch "$HIST_FILE"
+
+    # Skip if identical to most-recent entry
+    last=$(head -n1 "$HIST_FILE" 2>/dev/null)
+    [[ "$content" == "$last" ]] && { echo "cliphist: already saved."; exit 0; }
+
+    # Prepend new entry (entries are newline-separated; multi-line content is
+    # stored with internal newlines encoded as \n literal for simplicity).
+    encoded=$(printf '%s' "$content" | sed 's/\\/\\\\/g; s/$/\\n/' | tr -d '\n' | sed 's/\\n$//')
+    tmp=$(mktemp)
+    { echo "$encoded"; head -n $((MAX_ENTRIES - 1)) "$HIST_FILE"; } > "$tmp"
+    mv "$tmp" "$HIST_FILE"
+    echo "cliphist: saved (${#content} chars)."
+    ;;
+
+  list)
+    [[ ! -f "$HIST_FILE" ]] && { echo "(history is empty)"; exit 0; }
+    n=0
+    while IFS= read -r line; do
+        n=$((n+1))
+        decoded=$(printf '%s' "$line" | sed 's/\\n/\n/g; s/\\\\/\\/g')
+        preview=$(echo "$decoded" | head -c 120 | tr '\n' ' ')
+        printf "%3d  %s\n" "$n" "$preview"
+    done < "$HIST_FILE"
+    ;;
+
+  pick)
+    [[ ! -f "$HIST_FILE" ]] && { echo "cliphist: history is empty."; exit 0; }
+    if ! command -v fzf &>/dev/null; then
+        echo "cliphist: 'fzf' is required for interactive picking."
+        echo "  Install: sudo apt install fzf  OR  sudo pacman -S fzf"
+        echo ""
+        echo "Falling back to numbered list — enter a number:"
+        $0 list
+        read -rp "> " choice
+        line=$(sed -n "${choice}p" "$HIST_FILE")
+    else
+        line=$(while IFS= read -r l; do
+                   printf '%s\n' "$(echo "$l" | sed 's/\\n/ ↵ /g')"
+               done < "$HIST_FILE" | fzf --prompt="cliphist> " --height=40%)
+        # Map displayed line back to raw entry
+        line=$(grep -F "$(echo "$line" | sed 's/ ↵ /\\n/g')" "$HIST_FILE" | head -1)
+    fi
+    [[ -z "$line" ]] && exit 0
+    decoded=$(printf '%s' "$line" | sed 's/\\n/\n/g; s/\\\\/\\/g')
+    printf '%s' "$decoded" | clip_write
+    echo "cliphist: copied to clipboard."
+    ;;
+
+  clear)
+    rm -f "$HIST_FILE"
+    echo "cliphist: history cleared."
+    ;;
+
+  -h|--help) usage ;;
+  *) echo "cliphist: unknown command '$cmd'. Try --help."; exit 1 ;;
+esac

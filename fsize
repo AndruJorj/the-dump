@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""fsize — show human-readable file sizes in current (or given) directory, sorted by size."""
+import os, sys, stat
+
+RESET = "\033[0m"; BOLD = "\033[1m"; DIM = "\033[2m"
+BLUE  = "\033[34m"; CYAN = "\033[36m"; GREEN = "\033[32m"
+YELLOW= "\033[33m"; RED  = "\033[31m"
+
+def human(n):
+    for unit in ("B","K","M","G","T"):
+        if n < 1024:
+            return f"{n:6.1f} {unit}" if unit != "B" else f"{n:6.0f} {unit}"
+        n /= 1024
+    return f"{n:6.1f} P"
+
+def colour_for(path, size):
+    if os.path.islink(path):   return CYAN
+    if os.path.isdir(path):    return BLUE + BOLD
+    if size > 100 * 1024**2:   return RED
+    if size > 10  * 1024**2:   return YELLOW
+    if size > 1   * 1024**2:   return GREEN
+    return RESET
+
+def get_size(path):
+    try:
+        s = os.lstat(path)
+        if stat.S_ISDIR(s.st_mode):
+            total = 0
+            for root, dirs, files in os.walk(path):
+                for f in files:
+                    try: total += os.lstat(os.path.join(root, f)).st_size
+                    except OSError: pass
+            return total
+        return s.st_size
+    except OSError:
+        return 0
+
+def main():
+    args = sys.argv[1:]
+    show_hidden = "-a" in args or "--all" in args
+    dirs_only   = "-d" in args
+    reverse     = not ("-r" in args)    # default: largest first
+    target_dir  = "."
+
+    positional = [a for a in args if not a.startswith("-")]
+    if positional:
+        target_dir = positional[0]
+
+    if "--help" in args or "-h" in args:
+        print("Usage: fsize [dir] [-a] [-d] [-r]")
+        print("  -a   include hidden files")
+        print("  -d   directories only")
+        print("  -r   reverse order (smallest first)")
+        sys.exit(0)
+
+    try:
+        entries = os.listdir(target_dir)
+    except PermissionError:
+        print(f"fsize: permission denied: {target_dir}", file=sys.stderr); sys.exit(1)
+    except FileNotFoundError:
+        print(f"fsize: not found: {target_dir}", file=sys.stderr); sys.exit(1)
+
+    if not show_hidden:
+        entries = [e for e in entries if not e.startswith(".")]
+    if dirs_only:
+        entries = [e for e in entries if os.path.isdir(os.path.join(target_dir, e))]
+
+    items = []
+    for e in entries:
+        full = os.path.join(target_dir, e)
+        items.append((get_size(full), full, e))
+
+    items.sort(key=lambda x: x[0], reverse=reverse)
+    total = sum(s for s, *_ in items)
+
+    print(f"{BOLD}{'SIZE':>9}  NAME{RESET}   {DIM}({target_dir}){RESET}\n")
+    for size, full, name in items:
+        col = colour_for(full, size)
+        suffix = "/" if os.path.isdir(full) and not os.path.islink(full) else ""
+        link   = f" → {os.readlink(full)}" if os.path.islink(full) else ""
+        print(f"{col}{human(size)}{RESET}  {col}{name}{suffix}{RESET}{DIM}{link}{RESET}")
+
+    print(f"\n{DIM}{'─'*30}{RESET}")
+    print(f"{BOLD}{human(total)}{RESET}  total ({len(items)} items)")
+
+if __name__ == "__main__":
+    main()

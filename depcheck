@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# depcheck — check whether required system commands exist; suggest how to install missing ones.
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; YELLOW="\033[33m"; CYAN="\033[36m"
+
+# ── Install hints: command → (apt package, pacman package, brew package) ──────
+declare -A APT_PKG PACMAN_PKG BREW_PKG
+APT_PKG=(
+    [git]="git" [curl]="curl" [wget]="wget" [jq]="jq" [fzf]="fzf"
+    [python3]="python3" [python]="python3" [pip]="python3-pip"
+    [ffmpeg]="ffmpeg" [convert]="imagemagick" [identify]="imagemagick"
+    [notify-send]="libnotify-bin" [xclip]="xclip" [xdotool]="xdotool"
+    [xinput]="xinput" [pactl]="pulseaudio-utils" [amixer]="alsa-utils"
+    [brightnessctl]="brightnessctl" [playerctl]="playerctl"
+    [grim]="grim" [slurp]="slurp" [wl-copy]="wl-clipboard"
+    [iw]="iw" [iwconfig]="wireless-tools" [nmcli]="network-manager"
+    [ss]="iproute2" [netstat]="net-tools" [lsof]="lsof"
+    [nmap]="nmap" [nc]="netcat-openbsd" [socat]="socat"
+    [tmux]="tmux" [screen]="screen" [zsh]="zsh" [fish]="fish"
+    [docker]="docker.io" [docker-compose]="docker-compose"
+    [kubectl]="kubectl" [helm]="helm"
+    [rsync]="rsync" [rclone]="rclone"
+    [zip]="zip" [unzip]="unzip" [tar]="tar"
+    [gpg]="gnupg" [openssl]="openssl" [ssh]="openssh-client"
+    [htop]="htop" [tree]="tree" [ncdu]="ncdu"
+    [dig]="dnsutils" [nslookup]="dnsutils"
+    [sensors]="lm-sensors" [smartctl]="smartmontools"
+    [make]="make" [gcc]="gcc" [clang]="clang"
+    [node]="nodejs" [npm]="npm" [yarn]="yarnpkg"
+    [go]="golang-go" [cargo]="cargo" [rustc]="rustc"
+    [java]="default-jdk" [mvn]="maven" [gradle]="gradle"
+    [pv]="pv" [parallel]="parallel" [sponge]="moreutils"
+    [entr]="entr" [watchman]="watchman"
+)
+PACMAN_PKG=(
+    [git]="git" [curl]="curl" [wget]="wget" [jq]="jq" [fzf]="fzf"
+    [python3]="python" [python]="python" [pip]="python-pip"
+    [ffmpeg]="ffmpeg" [convert]="imagemagick"
+    [notify-send]="libnotify" [xclip]="xclip" [xdotool]="xdotool"
+    [xinput]="xorg-xinput" [pactl]="libpulse" [amixer]="alsa-utils"
+    [brightnessctl]="brightnessctl" [playerctl]="playerctl"
+    [grim]="grim" [slurp]="slurp" [wl-copy]="wl-clipboard"
+    [iw]="iw" [nmcli]="networkmanager"
+    [ss]="iproute2" [lsof]="lsof"
+    [docker]="docker" [kubectl]="kubectl" [helm]="helm"
+    [rsync]="rsync" [zip]="zip" [unzip]="unzip"
+    [gpg]="gnupg" [openssl]="openssl" [ssh]="openssh"
+    [htop]="htop" [tree]="tree" [ncdu]="ncdu"
+    [dig]="bind" [sensors]="lm_sensors"
+    [node]="nodejs" [npm]="npm" [go]="go" [cargo]="rust"
+    [pv]="pv" [parallel]="parallel"
+)
+BREW_PKG=(
+    [git]="git" [curl]="curl" [wget]="wget" [jq]="jq" [fzf]="fzf"
+    [python3]="python" [ffmpeg]="ffmpeg" [convert]="imagemagick"
+    [pactl]="pulseaudio" [iw]="iw" [nmcli]="networkmanager"
+    [docker]="docker" [kubectl]="kubernetes-cli" [helm]="helm"
+    [rsync]="rsync" [gpg]="gnupg" [openssl]="openssl"
+    [htop]="htop" [tree]="tree" [ncdu]="ncdu" [dig]="bind"
+    [node]="node" [go]="go" [cargo]="rust" [pv]="pv" [parallel]="parallel"
+)
+
+usage() {
+    cat <<EOF
+depcheck — verify required commands are installed
+
+Usage:
+  depcheck COMMAND [COMMAND ...]
+  depcheck --required curl git jq [--optional fzf imagemagick]
+  depcheck --file deps.txt
+
+Options:
+  --required CMD...   Required commands (exit 1 if any missing)
+  --optional CMD...   Optional commands (warn but don't fail)
+  --file FILE         Read commands from file (one per line)
+  --json              Output as JSON
+  --quiet,-q          Only print missing items
+  --version CMD       Show version of found commands
+  -h, --help          This help
+
+Examples:
+  depcheck curl jq git python3
+  depcheck --required ffmpeg --optional imagemagick
+  depcheck --json | jq '.missing'
+  echo -e 'curl\njq\ngit' | depcheck --file -
+EOF
+    exit 0
+}
+
+detect_pkg_manager() {
+    command -v apt-get &>/dev/null && echo "apt" && return
+    command -v pacman  &>/dev/null && echo "pacman" && return
+    command -v brew    &>/dev/null && echo "brew" && return
+    echo "unknown"
+}
+
+install_hint() {
+    local cmd="$1" mgr="$2"
+    case "$mgr" in
+        apt)    pkg="${APT_PKG[$cmd]:-$cmd}";    echo "sudo apt install $pkg" ;;
+        pacman) pkg="${PACMAN_PKG[$cmd]:-$cmd}"; echo "sudo pacman -S $pkg" ;;
+        brew)   pkg="${BREW_PKG[$cmd]:-$cmd}";   echo "brew install $pkg" ;;
+        *)      echo "(no hint available)" ;;
+    esac
+}
+
+JSON=0; QUIET=0; SHOW_VERSION=0
+REQUIRED=(); OPTIONAL=(); EXTRA=(); FILE=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --required)  shift; while [[ $# -gt 0 && "$1" != --* ]]; do REQUIRED+=("$1"); shift; done ;;
+        --optional)  shift; while [[ $# -gt 0 && "$1" != --* ]]; do OPTIONAL+=("$1"); shift; done ;;
+        --file)      FILE="$2"; shift 2 ;;
+        --json)      JSON=1; shift ;;
+        --quiet|-q)  QUIET=1; shift ;;
+        --version)   SHOW_VERSION=1; shift ;;
+        -h|--help)   usage ;;
+        --*)         echo "depcheck: unknown option '$1'" >&2; exit 1 ;;
+        *)           EXTRA+=("$1"); shift ;;
+    esac
+done
+
+# Combine: positional args are treated as required
+REQUIRED+=("${EXTRA[@]}")
+
+# Read from file
+if [[ -n "$FILE" ]]; then
+    src="$FILE"
+    [[ "$FILE" == "-" ]] && src="/dev/stdin"
+    while IFS= read -r line; do
+        line="${line%%#*}"  # strip comments
+        line="${line// /}"  # trim whitespace
+        [[ -n "$line" ]] && REQUIRED+=("$line")
+    done < "$src"
+fi
+
+if [[ ${#REQUIRED[@]} -eq 0 && ${#OPTIONAL[@]} -eq 0 ]]; then
+    echo "depcheck: no commands given. Try --help." >&2; exit 1
+fi
+
+PKG_MGR=$(detect_pkg_manager)
+ok=(); missing=(); warn=()
+
+check_one() {
+    local cmd="$1"
+    if command -v "$cmd" &>/dev/null; then
+        local ver=""
+        if [[ $SHOW_VERSION -eq 1 ]]; then
+            ver=$( ("$cmd" --version 2>&1 || "$cmd" -version 2>&1 || true) | head -1 | grep -oP '[\d]+\.[\d]+[\d.]*' | head -1)
+            [[ -n "$ver" ]] && ver=" (v${ver})"
+        fi
+        echo "ok|${cmd}${ver}"
+    else
+        local hint; hint=$(install_hint "$cmd" "$PKG_MGR")
+        echo "miss|${cmd}|${hint}"
+    fi
+}
+
+if [[ $JSON -eq 1 ]]; then
+    echo "{"
+    echo "  \"pkg_manager\": \"$PKG_MGR\","
+    first_req=1
+    echo "  \"required\": ["
+    for cmd in "${REQUIRED[@]}"; do
+        result=$(check_one "$cmd")
+        status="${result%%|*}"; rest="${result#*|}"
+        cmd_part="${rest%%|*}"; hint="${rest##*|}"
+        [[ $first_req -eq 0 ]] && echo ","
+        printf '    {"command":"%s","found":%s,"hint":"%s"}' \
+               "$cmd_part" "$([ "$status" = ok ] && echo true || echo false)" "$hint"
+        first_req=0
+    done
+    echo ""
+    echo "  ],"
+    echo "  \"optional\": ["
+    first_opt=1
+    for cmd in "${OPTIONAL[@]}"; do
+        result=$(check_one "$cmd")
+        status="${result%%|*}"; rest="${result#*|}"
+        cmd_part="${rest%%|*}"; hint="${rest##*|}"
+        [[ $first_opt -eq 0 ]] && echo ","
+        printf '    {"command":"%s","found":%s,"hint":"%s"}' \
+               "$cmd_part" "$([ "$status" = ok ] && echo true || echo false)" "$hint"
+        first_opt=0
+    done
+    echo ""
+    echo "  ]"
+    echo "}"
+    exit 0
+fi
+
+[[ $QUIET -eq 0 ]] && echo -e "\n${BOLD}depcheck${RESET}  ${DIM}pkg-manager: ${PKG_MGR}${RESET}\n"
+
+fail=0
+for cmd in "${REQUIRED[@]}"; do
+    result=$(check_one "$cmd")
+    status="${result%%|*}"; rest="${result#*|}"
+    name="${rest%%|*}"; hint="${rest##*|}"
+    if [[ "$status" == "ok" ]]; then
+        [[ $QUIET -eq 0 ]] && echo -e "  ${GREEN}✔${RESET}  ${BOLD}${name}${RESET}"
+    else
+        fail=1
+        echo -e "  ${RED}✘${RESET}  ${BOLD}${name}${RESET}  ${DIM}→ ${hint}${RESET}"
+    fi
+done
+
+for cmd in "${OPTIONAL[@]}"; do
+    result=$(check_one "$cmd")
+    status="${result%%|*}"; rest="${result#*|}"
+    name="${rest%%|*}"; hint="${rest##*|}"
+    if [[ "$status" == "ok" ]]; then
+        [[ $QUIET -eq 0 ]] && echo -e "  ${GREEN}✔${RESET}  ${BOLD}${name}${RESET}  ${DIM}(optional)${RESET}"
+    else
+        echo -e "  ${YELLOW}○${RESET}  ${BOLD}${name}${RESET}  ${DIM}optional — ${hint}${RESET}"
+    fi
+done
+
+[[ $QUIET -eq 0 ]] && echo ""
+exit $fail

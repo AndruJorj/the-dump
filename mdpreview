@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""mdpreview — render Markdown to the terminal (no external deps needed)."""
+import sys, re, os, textwrap, shutil
+
+# ANSI colour helpers
+R="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"; ITALIC="\033[3m"; UNDER="\033[4m"
+H1="\033[1;35m"; H2="\033[1;34m"; H3="\033[1;36m"
+CODE_BG="\033[48;5;236m\033[37m"; LINK="\033[36m"
+RULE="\033[90m"; BLOCK="\033[3;90m"
+GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"
+
+W = min(shutil.get_terminal_size().columns, 100)
+
+def inline(text):
+    """Apply inline Markdown: bold, italic, code, links."""
+    # code spans first (prevent other replacements inside)
+    parts = re.split(r'(`+)(.*?)\1', text)
+    result = []
+    i = 0
+    while i < len(parts):
+        if i + 2 < len(parts) and re.match(r'`+', parts[i] or ''):
+            # Not how re.split works — just process whole string
+            break
+        result.append(parts[i])
+        i += 1
+    text = ''.join(result) if result else text
+
+    text = re.sub(r'`(.+?)`',      lambda m: f"{CODE_BG}{m.group(1)}{R}", text)
+    text = re.sub(r'\*\*(.+?)\*\*',lambda m: f"{BOLD}{m.group(1)}{R}", text)
+    text = re.sub(r'__(.+?)__',    lambda m: f"{BOLD}{m.group(1)}{R}", text)
+    text = re.sub(r'\*(.+?)\*',    lambda m: f"{ITALIC}{m.group(1)}{R}", text)
+    text = re.sub(r'_(.+?)_',      lambda m: f"{ITALIC}{m.group(1)}{R}", text)
+    text = re.sub(r'~~(.+?)~~',    lambda m: f"{DIM}{m.group(1)}{R}", text)
+    text = re.sub(r'\[([^\]]+)\]\(([^)]+)\)',
+                  lambda m: f"{UNDER}{m.group(1)}{R} {LINK}({m.group(2)}){R}", text)
+    return text
+
+def render(src):
+    lines = src.splitlines()
+    i = 0
+    in_code = False
+    code_fence = ""
+    code_buf = []
+    out = []
+
+    while i < len(lines):
+        line = lines[i]
+
+        # Fenced code block
+        fence = re.match(r'^(`{3,}|~{3,})(.*)', line)
+        if fence and not in_code:
+            in_code = True
+            code_fence = fence.group(1)
+            lang = fence.group(2).strip()
+            out.append(f"\n{CODE_BG} {lang or 'code'} {R}")
+            i += 1; continue
+        if in_code:
+            if line.startswith(code_fence):
+                for cl in code_buf:
+                    out.append(f"{CODE_BG}  {cl:<{W-4}}{R}")
+                code_buf = []
+                in_code = False
+                out.append("")
+            else:
+                code_buf.append(line)
+            i += 1; continue
+
+        # Horizontal rule
+        if re.match(r'^[-*_]{3,}\s*$', line):
+            out.append(f"{RULE}{'─' * W}{R}")
+            i += 1; continue
+
+        # Headings
+        m = re.match(r'^(#{1,6})\s+(.*)', line)
+        if m:
+            level = len(m.group(1))
+            text  = inline(m.group(2))
+            color = [H1, H1, H2, H2, H3, H3][level - 1]
+            prefix= ["▌ ", "▌ ", "  ", "  ", "  ", "  "][level - 1]
+            if level == 1:
+                out.append(f"\n{color}{BOLD}{'═' * min(len(m.group(2))+4, W)}{R}")
+                out.append(f"{color}{BOLD}  {text}{R}")
+                out.append(f"{color}{BOLD}{'═' * min(len(m.group(2))+4, W)}{R}\n")
+            else:
+                out.append(f"\n{color}{BOLD}{prefix}{text}{R}\n")
+            i += 1; continue
+
+        # Blockquote
+        if line.startswith(">"):
+            text = line.lstrip("> ")
+            out.append(f"  {BLOCK}│ {inline(text)}{R}")
+            i += 1; continue
+
+        # Unordered list
+        m = re.match(r'^(\s*)([-*+])\s+(.*)', line)
+        if m:
+            indent = len(m.group(1)) // 2
+            bullet = ["•", "◦", "▸"][min(indent, 2)]
+            out.append(f"  {'  '*indent}{GREEN}{bullet}{R} {inline(m.group(3))}")
+            i += 1; continue
+
+        # Ordered list
+        m = re.match(r'^(\s*)(\d+)\.\s+(.*)', line)
+        if m:
+            out.append(f"  {YELLOW}{m.group(2)}.{R} {inline(m.group(3))}")
+            i += 1; continue
+
+        # Blank line
+        if line.strip() == "":
+            out.append("")
+            i += 1; continue
+
+        # Normal paragraph (wrap it)
+        para = [line]
+        i += 1
+        while i < len(lines) and lines[i].strip() and not re.match(r'^[#>`\-*+]|^\d+\.', lines[i]):
+            para.append(lines[i]); i += 1
+        full = " ".join(para)
+        for wrapped in textwrap.wrap(inline(full), width=W):
+            out.append(wrapped)
+        out.append("")
+
+    return "\n".join(out)
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print("Usage: mdpreview <file.md>")
+        print("       mdpreview -   (read from stdin)")
+        sys.exit(0)
+
+    path = sys.argv[1]
+    try:
+        src = sys.stdin.read() if path == "-" else open(path).read()
+    except FileNotFoundError:
+        print(f"mdpreview: file not found: {path}", file=sys.stderr); sys.exit(1)
+
+    print(render(src))
+
+if __name__ == "__main__":
+    main()

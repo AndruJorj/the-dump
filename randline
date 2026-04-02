@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""randline — print a random non-empty line from a file."""
+import sys, random, os
+
+def main():
+    args = sys.argv[1:]
+
+    if not args or args[0] in ("-h", "--help"):
+        print("Usage: randline <file> [file2 …]")
+        print("       randline -   (read from stdin)")
+        print("  -n <N>   print N random lines (default 1)")
+        print("  --seed N use a fixed random seed")
+        sys.exit(0 if "--help" in sys.argv else 1)
+
+    count = 1
+    seed  = None
+    files = []
+    i = 0
+    while i < len(args):
+        if args[i] == "-n" and i+1 < len(args):
+            count = int(args[i+1]); i += 2
+        elif args[i] == "--seed" and i+1 < len(args):
+            seed = int(args[i+1]); i += 2
+        else:
+            files.append(args[i]); i += 1
+
+    if seed is not None:
+        random.seed(seed)
+
+    lines = []
+    for path in files:
+        try:
+            src = sys.stdin if path == "-" else open(path)
+            for line in src:
+                stripped = line.rstrip("\n")
+                if stripped.strip():
+                    lines.append(stripped)
+            if path != "-":
+                src.close()
+        except FileNotFoundError:
+            print(f"randline: file not found: {path}", file=sys.stderr)
+        except PermissionError:
+            print(f"randline: permission denied: {path}", file=sys.stderr)
+
+    if not lines:
+        print("randline: no non-empty lines found.", file=sys.stderr)
+        sys.exit(1)
+
+    chosen = random.sample(lines, min(count, len(lines)))
+    for line in chosen:
+        print(line)
+
+if __name__ == "__main__":
+    main()

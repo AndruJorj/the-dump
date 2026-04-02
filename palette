@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""palette — generate a harmonious colour palette from a seed colour. Zero deps."""
+import sys, re, math, argparse
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+
+def hex_to_rgb(h):
+    h = h.lstrip("#")
+    if len(h) == 3: h = "".join(c*2 for c in h)
+    return tuple(int(h[i:i+2], 16) for i in (0, 2, 4))
+
+def rgb_to_hex(r, g, b):
+    return f"#{int(r):02x}{int(g):02x}{int(b):02x}"
+
+def rgb_to_hsl(r, g, b):
+    r, g, b = r/255, g/255, b/255
+    hi = max(r,g,b); lo = min(r,g,b); d = hi-lo
+    l = (hi+lo)/2
+    s = 0 if d == 0 else d / (1-abs(2*l-1))
+    if d == 0: h = 0
+    elif hi == r: h = 60 * ((g-b)/d % 6)
+    elif hi == g: h = 60 * ((b-r)/d + 2)
+    else:         h = 60 * ((r-g)/d + 4)
+    return h, s, l
+
+def hsl_to_rgb(h, s, l):
+    c = (1-abs(2*l-1))*s
+    x = c*(1-abs((h/60)%2-1))
+    m = l - c/2
+    h = h % 360
+    if   h < 60:  r,g,b = c,x,0
+    elif h < 120: r,g,b = x,c,0
+    elif h < 180: r,g,b = 0,c,x
+    elif h < 240: r,g,b = 0,x,c
+    elif h < 300: r,g,b = x,0,c
+    else:         r,g,b = c,0,x
+    return int((r+m)*255), int((g+m)*255), int((b+m)*255)
+
+def generate(h, s, l, scheme, steps):
+    """Return a list of (hex, label) pairs."""
+    results = []
+    if scheme == "monochromatic":
+        for i in range(steps):
+            nl = 0.1 + 0.8 * i / max(steps-1,1)
+            results.append((rgb_to_hex(*hsl_to_rgb(h, s, nl)), f"L={nl:.0%}"))
+    elif scheme == "complementary":
+        results.append((rgb_to_hex(*hsl_to_rgb(h,s,l)),         "primary"))
+        results.append((rgb_to_hex(*hsl_to_rgb((h+180)%360,s,l)),"complement"))
+        # Shades of each
+        for shade in (0.3, 0.5, 0.7):
+            results.append((rgb_to_hex(*hsl_to_rgb(h,s,shade)),          f"p-{shade:.0%}"))
+            results.append((rgb_to_hex(*hsl_to_rgb((h+180)%360,s,shade)),f"c-{shade:.0%}"))
+    elif scheme == "triadic":
+        for i, angle in enumerate([0, 120, 240]):
+            nh = (h + angle) % 360
+            results.append((rgb_to_hex(*hsl_to_rgb(nh,s,l)), f"triad-{i+1}"))
+            results.append((rgb_to_hex(*hsl_to_rgb(nh,s,max(0.2,l-0.2))), f"t{i+1}-dark"))
+            results.append((rgb_to_hex(*hsl_to_rgb(nh,s,min(0.9,l+0.2))), f"t{i+1}-light"))
+    elif scheme == "analogous":
+        spread = 30
+        for i in range(steps):
+            angle = h + (i - steps//2) * spread / max(steps-1,1)
+            results.append((rgb_to_hex(*hsl_to_rgb(angle%360, s, l)), f"+{int(angle-h):+d}°"))
+    elif scheme == "split-complementary":
+        for angle, label in [(0,"primary"),(150,"split-1"),(210,"split-2")]:
+            nh = (h + angle) % 360
+            results.append((rgb_to_hex(*hsl_to_rgb(nh,s,l)), label))
+    elif scheme == "shades":
+        # Tints (light), base, shades (dark)
+        for i in range(steps):
+            nl = 0.95 - 0.9 * i / max(steps-1,1)
+            results.append((rgb_to_hex(*hsl_to_rgb(h, s, nl)),
+                            f"50" if nl>0.9 else
+                            f"{int((1-nl)*10)*100}"))
+    return results
+
+def ansi_block(hex_colour):
+    r, g, b = hex_to_rgb(hex_colour)
+    return f"\033[48;2;{r};{g};{b}m  \033[0m"
+
+def readable_text(hex_colour):
+    """Return ANSI sequence for readable text on this background."""
+    r, g, b = hex_to_rgb(hex_colour)
+    luminance = 0.2126*r + 0.7152*g + 0.0722*b
+    return "\033[97m" if luminance < 128 else "\033[30m"
+
+def main():
+    p = argparse.ArgumentParser(
+        description="palette — generate a colour palette from a seed colour",
+        epilog="""Examples:
+  palette '#4488cc'
+  palette --scheme complementary '#e05c2a'
+  palette --scheme shades --steps 10 '#1d9e75'
+  palette '#7f77dd' --ansi""")
+    p.add_argument("colour",          help="seed colour as #RRGGBB or #RGB")
+    p.add_argument("--scheme","-s",   default="monochromatic",
+                   choices=["monochromatic","complementary","triadic",
+                            "analogous","split-complementary","shades"],
+                   help="colour scheme type (default: monochromatic)")
+    p.add_argument("--steps","-n",    type=int, default=7,
+                   help="number of colours (where applicable; default 7)")
+    p.add_argument("--ansi",          action="store_true",
+                   help="include ANSI escape codes in output")
+    p.add_argument("--json",          action="store_true")
+    p.add_argument("--css",           action="store_true",
+                   help="output as CSS custom properties")
+    args = p.parse_args()
+
+    # Validate seed
+    seed = args.colour.strip()
+    if not re.match(r'^#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?$', seed):
+        print(f"palette: invalid colour '{seed}'. Use #RRGGBB or #RGB.", file=sys.stderr)
+        sys.exit(1)
+
+    r, g, b = hex_to_rgb(seed)
+    h, s, l  = rgb_to_hsl(r, g, b)
+
+    colours = generate(h, s, l, args.scheme, args.steps)
+
+    if args.json:
+        import json
+        print(json.dumps([{"hex": c, "label": lb,
+                           "rgb": hex_to_rgb(c)} for c,lb in colours], indent=2))
+        return
+
+    if args.css:
+        print(f"/* palette: {seed} ({args.scheme}) */")
+        for i, (c, lb) in enumerate(colours):
+            name = re.sub(r'[^a-z0-9]','-', lb.lower()).strip('-')
+            print(f"  --color-{name}: {c};")
+        return
+
+    # Terminal display
+    print(f"\n{BOLD}palette{RESET}  {seed}  {DIM}scheme={args.scheme}  "
+          f"hsl({h:.0f}°, {s:.0%}, {l:.0%}){RESET}\n")
+
+    print(f"  {BOLD}{'HEX':<12}  {'HSL':<22}  {'LABEL':<14}  SWATCH{RESET}")
+    print(f"  {DIM}{'─'*12}  {'─'*22}  {'─'*14}  {'─'*12}{RESET}")
+
+    for colour, label in colours:
+        cr, cg, cb = hex_to_rgb(colour)
+        ch, cs, cl  = rgb_to_hsl(cr, cg, cb)
+        hsl_str    = f"hsl({ch:.0f}°, {cs:.0%}, {cl:.0%})"
+        swatch     = f"\033[48;2;{cr};{cg};{cb}m    {RESET}" if args.ansi else ""
+        ansi_str   = f"  \\033[48;2;{cr};{cg};{cb}m" if args.ansi else ""
+
+        print(f"  {BOLD}{colour:<12}{RESET}  {DIM}{hsl_str:<22}{RESET}  "
+              f"{label:<14}  {swatch}{DIM}{ansi_str}{RESET}")
+
+    print()
+
+if __name__ == "__main__":
+    main()

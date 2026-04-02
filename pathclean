@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# pathclean — deduplicate $PATH and remove non-existent directories.
+# Usage: eval "$(pathclean --export)"   to apply to the current shell.
+
+usage() {
+    cat <<EOF
+pathclean — clean and deduplicate \$PATH
+
+Usage:
+  pathclean             Print what the cleaned PATH would be
+  pathclean --export    Print: export PATH="…"  (use with eval)
+  pathclean --diff      Show what was removed / what remains
+  pathclean --help      This help text
+
+To apply permanently, add to ~/.bashrc or ~/.zshrc:
+  export PATH="\$(pathclean)"
+EOF
+    exit 0
+}
+
+MODE="print"
+[[ "$1" == "--export" ]] && MODE="export"
+[[ "$1" == "--diff"   ]] && MODE="diff"
+[[ "$1" == "--help" || "$1" == "-h" ]] && usage
+
+IFS=':' read -ra parts <<< "$PATH"
+
+declare -a kept removed_dup removed_missing
+declare -A seen
+
+for dir in "${parts[@]}"; do
+    # Normalise trailing slash
+    dir="${dir%/}"
+    [[ -z "$dir" ]] && continue
+
+    if [[ -v seen["$dir"] ]]; then
+        removed_dup+=("$dir")
+        continue
+    fi
+    seen["$dir"]=1
+
+    if [[ ! -d "$dir" ]]; then
+        removed_missing+=("$dir")
+        continue
+    fi
+
+    kept+=("$dir")
+done
+
+new_path=$(IFS=':'; echo "${kept[*]}")
+
+case "$MODE" in
+    print)   echo "$new_path" ;;
+    export)  echo "export PATH=\"$new_path\"" ;;
+    diff)
+        echo "✔  KEPT (${#kept[@]}):"
+        for d in "${kept[@]}"; do echo "     $d"; done
+
+        if [[ ${#removed_dup[@]} -gt 0 ]]; then
+            echo ""
+            echo "⚠  DUPLICATES REMOVED (${#removed_dup[@]}):"
+            for d in "${removed_dup[@]}"; do echo "     $d"; done
+        fi
+
+        if [[ ${#removed_missing[@]} -gt 0 ]]; then
+            echo ""
+            echo "✘  NON-EXISTENT REMOVED (${#removed_missing[@]}):"
+            for d in "${removed_missing[@]}"; do echo "     $d"; done
+        fi
+        ;;
+esac

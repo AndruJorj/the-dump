@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""termcolors — display terminal colour capabilities with ANSI escape codes."""
+import sys, os, argparse, shutil
+
+RESET = "\033[0m"; BOLD = "\033[1m"; DIM = "\033[2m"
+
+def print_basic_16():
+    """The original 16 ANSI colours."""
+    names = ["black","red","green","yellow","blue","magenta","cyan","white"]
+    print(f"\n{BOLD}Basic 16 colours{RESET}\n")
+    # Normal
+    row = "  "
+    for i, name in enumerate(names):
+        row += f"\033[3{i}m{name:<10}{RESET}"
+    print(row)
+    # Bright
+    row = "  "
+    for i, name in enumerate(names):
+        row += f"\033[9{i}m{'bright-'+name:<13}{RESET}"
+    print(row)
+    print()
+    # Background
+    row = "  "
+    for i in range(8):
+        row += f"\033[4{i}m  \033[0m "
+    print(f"  Background: {row}\n")
+    row = "  "
+    for i in range(8):
+        row += f"\033[10{i}m  \033[0m "
+    print(f"  Bright bg:  {row}\n")
+
+def print_256():
+    """256-colour palette."""
+    print(f"\n{BOLD}256-colour palette{RESET}\n")
+    # Standard 0–15
+    print("  0–15 (standard):")
+    row = "  "
+    for i in range(16):
+        row += f"\033[48;5;{i}m  {RESET}"
+        if i == 7: row += " "
+    print(row + "\n")
+    # 16–231 colour cube
+    print("  16–231 (6×6×6 colour cube):")
+    for row_start in range(16, 232, 36):
+        row = "  "
+        for i in range(row_start, min(row_start+36, 232)):
+            row += f"\033[48;5;{i}m  {RESET}"
+        print(row)
+    print()
+    # 232–255 greyscale
+    print("  232–255 (greyscale):")
+    row = "  "
+    for i in range(232, 256):
+        row += f"\033[48;5;{i}m  {RESET}"
+    print(row + "\n")
+
+def print_truecolor():
+    """True colour gradient demo."""
+    cols = shutil.get_terminal_size().columns - 4
+    print(f"\n{BOLD}True colour (24-bit){RESET}\n")
+    # Red→Green→Blue gradient
+    for row, (r1,g1,b1,r2,g2,b2,label) in enumerate([
+        (255,0,0,  0,255,0,   "red → green"),
+        (0,255,0,  0,0,255,   "green → blue"),
+        (0,0,255,  255,0,255, "blue → magenta"),
+        (255,0,255,255,255,0, "magenta → yellow"),
+    ]):
+        row_str = f"  {DIM}{label:20}{RESET}"
+        w = cols - 22
+        for i in range(w):
+            t = i / max(w-1, 1)
+            r = int(r1 + (r2-r1)*t)
+            g = int(g1 + (g2-g1)*t)
+            b = int(b1 + (b2-b1)*t)
+            row_str += f"\033[48;2;{r};{g};{b}m {RESET}"
+        print(row_str)
+    print()
+
+def print_styles():
+    """Text style codes."""
+    print(f"\n{BOLD}Text styles{RESET}\n")
+    styles = [
+        ("1", "bold",      "\033[1mBold\033[0m"),
+        ("2", "dim",       "\033[2mDim\033[0m"),
+        ("3", "italic",    "\033[3mItalic\033[0m"),
+        ("4", "underline", "\033[4mUnderline\033[0m"),
+        ("5", "blink",     "\033[5mBlink\033[0m"),
+        ("7", "reverse",   "\033[7mReverse\033[0m"),
+        ("9", "strike",    "\033[9mStrike\033[0m"),
+    ]
+    for code, name, demo in styles:
+        print(f"  \\033[{code}m  {name:<12}  {demo}")
+    print()
+
+def print_ansi_table():
+    """Compact ANSI code reference."""
+    print(f"\n{BOLD}ANSI code reference{RESET}\n")
+    rows = [
+        ("Reset",    "\\033[0m"),
+        ("Bold",     "\\033[1m"),
+        ("Dim",      "\\033[2m"),
+        ("Italic",   "\\033[3m"),
+        ("Underline","\\033[4m"),
+        ("Blink",    "\\033[5m"),
+        ("Reverse",  "\\033[7m"),
+        ("FG colour","\\033[3{n}m  (n=0-7)"),
+        ("BG colour","\\033[4{n}m  (n=0-7)"),
+        ("FG bright","\\033[9{n}m  (n=0-7)"),
+        ("256 FG",   "\\033[38;5;{n}m  (n=0-255)"),
+        ("256 BG",   "\\033[48;5;{n}m  (n=0-255)"),
+        ("TC FG",    "\\033[38;2;{r};{g};{b}m"),
+        ("TC BG",    "\\033[48;2;{r};{g};{b}m"),
+    ]
+    for name, code in rows:
+        print(f"  {BOLD}{name:<12}{RESET}  {DIM}{code}{RESET}")
+    print()
+
+def main():
+    p = argparse.ArgumentParser(description="termcolors — display terminal colour capabilities")
+    p.add_argument("--256",        dest="p256",       action="store_true", help="show 256-colour palette")
+    p.add_argument("--truecolor",  dest="truecolor",  action="store_true", help="show true-colour gradient")
+    p.add_argument("--styles",     action="store_true",                    help="show text styles only")
+    p.add_argument("--ansi-codes", dest="ansi_codes", action="store_true", help="show ANSI code reference")
+    p.add_argument("--all",        action="store_true",                    help="show everything")
+    args = p.parse_args()
+
+    # Detect colour support
+    term    = os.environ.get("TERM","")
+    colorterm = os.environ.get("COLORTERM","")
+    has_256  = "256" in term or "256" in colorterm or args.all
+    has_tc   = colorterm in ("truecolor","24bit") or args.all
+
+    if args.styles:
+        print_styles(); return
+    if args.ansi_codes:
+        print_ansi_table(); return
+
+    print_basic_16()
+
+    if args.p256 or args.all or has_256:
+        print_256()
+
+    if args.truecolor or args.all or has_tc:
+        print_truecolor()
+
+    if args.all:
+        print_styles()
+        print_ansi_table()
+
+    # Summary
+    tc_flag = f"{colorterm}" if colorterm else "not set"
+    print(f"  {DIM}TERM={term}  COLORTERM={tc_flag}  "
+          f"{'256-colour' if has_256 else 'basic'}  "
+          f"{'true-colour' if has_tc else 'no-truecolor'}{RESET}\n")
+
+if __name__ == "__main__":
+    main()

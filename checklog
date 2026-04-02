@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# checklog — a persistent checklist stored in a plain text file.
+
+DATA_FILE="${CHECKLOG_FILE:-$HOME/.checklist.txt}"
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"; CYAN="\033[36m"
+
+usage() {
+    cat <<EOF
+checklog — persistent terminal checklist
+
+Usage:
+  checklog add 'item text'     Add a new item
+  checklog done N              Mark item N as done
+  checklog undone N            Mark item N as not done
+  checklog remove N            Delete item N
+  checklog list                Show all items (default)
+  checklog clear-done          Remove all completed items
+  checklog clear               Delete all items (with confirmation)
+  checklog edit                Open in \$EDITOR
+  -h, --help                   This help
+
+Checklist file: $DATA_FILE
+Set CHECKLOG_FILE to change location.
+
+Examples:
+  checklog add 'write release notes'
+  checklog add 'update changelog'
+  checklog done 1
+  checklog list
+EOF
+    exit 0
+}
+
+ensure_file() { touch "$DATA_FILE" 2>/dev/null || true; }
+
+list_items() {
+    ensure_file
+    local count=0
+    echo ""
+    while IFS='|' read -r status text date_added; do
+        count=$(( count + 1 ))
+        if [[ "$status" == "done" ]]; then
+            printf "  ${DIM}%3d  [${GREEN}✔${DIM}] %-s  ${DIM}(done)${RESET}\n" \
+                   "$count" "$text"
+        else
+            printf "  ${BOLD}%3d  [ ] %-s${RESET}\n" "$count" "$text"
+        fi
+    done < "$DATA_FILE"
+    if [[ $count -eq 0 ]]; then
+        echo -e "  ${DIM}(empty — add items with: checklog add 'your task')${RESET}"
+    else
+        local total_done=$(grep -c '^done|' "$DATA_FILE" 2>/dev/null || echo 0)
+        echo -e "\n  ${DIM}${total_done}/${count} done${RESET}"
+    fi
+    echo ""
+}
+
+get_item_text() {
+    local n="$1"
+    sed -n "${n}p" "$DATA_FILE" | cut -d'|' -f2
+}
+
+set_status() {
+    local n="$1" new_status="$2"
+    local total=$(wc -l < "$DATA_FILE" 2>/dev/null || echo 0)
+    if [[ $n -lt 1 || $n -gt $total ]]; then
+        echo -e "${RED}checklog: item $n not found (total: $total)${RESET}" >&2
+        return 1
+    fi
+    local text date_added
+    IFS='|' read -r _ text date_added <<< "$(sed -n "${n}p" "$DATA_FILE")"
+    local tmp; tmp=$(mktemp)
+    awk -v n="$n" -v status="$new_status" -v text="$text" -v da="$date_added" \
+        'NR==n { print status "|" text "|" da; next } { print }' \
+        "$DATA_FILE" > "$tmp"
+    mv "$tmp" "$DATA_FILE"
+}
+
+cmd="${1:-list}"
+shift 2>/dev/null || true
+
+case "$cmd" in
+    add|a)
+        [[ -z "$*" ]] && { echo "checklog: need item text. e.g.: checklog add 'my task'" >&2; exit 1; }
+        ensure_file
+        ts=$(date '+%Y-%m-%d')
+        echo "todo|$*|$ts" >> "$DATA_FILE"
+        n=$(wc -l < "$DATA_FILE")
+        echo -e "  ${GREEN}+${RESET}  ${BOLD}[$n]${RESET} $*"
+        ;;
+
+    done|d|check|tick)
+        [[ -z "$1" ]] && { echo "checklog: need item number." >&2; exit 1; }
+        for n in "$@"; do
+            text=$(get_item_text "$n")
+            set_status "$n" "done" && \
+                echo -e "  ${GREEN}✔${RESET}  ${DIM}[$n]${RESET} ${DIM}${text}${RESET}"
+        done
+        ;;
+
+    undone|u|uncheck|untick)
+        [[ -z "$1" ]] && { echo "checklog: need item number." >&2; exit 1; }
+        for n in "$@"; do
+            text=$(get_item_text "$n")
+            set_status "$n" "todo" && \
+                echo -e "  ${YELLOW}○${RESET}  ${BOLD}[$n]${RESET} ${text}"
+        done
+        ;;
+
+    remove|rm|delete|del)
+        [[ -z "$1" ]] && { echo "checklog: need item number." >&2; exit 1; }
+        n="$1"
+        text=$(get_item_text "$n")
+        total=$(wc -l < "$DATA_FILE" 2>/dev/null || echo 0)
+        if [[ $n -lt 1 || $n -gt $total ]]; then
+            echo -e "${RED}checklog: item $n not found${RESET}" >&2; exit 1
+        fi
+        tmp=$(mktemp)
+        awk -v n="$n" 'NR!=n' "$DATA_FILE" > "$tmp" && mv "$tmp" "$DATA_FILE"
+        echo -e "  ${RED}−${RESET}  removed: ${DIM}${text}${RESET}"
+        ;;
+
+    clear-done|cleardone)
+        before=$(wc -l < "$DATA_FILE" 2>/dev/null || echo 0)
+        tmp=$(mktemp)
+        grep -v '^done|' "$DATA_FILE" > "$tmp" 2>/dev/null || true
+        mv "$tmp" "$DATA_FILE"
+        after=$(wc -l < "$DATA_FILE" 2>/dev/null || echo 0)
+        removed=$(( before - after ))
+        echo -e "${GREEN}✔  Removed ${removed} completed item(s).${RESET}"
+        ;;
+
+    clear)
+        total=$(wc -l < "$DATA_FILE" 2>/dev/null || echo 0)
+        read -rp "Delete all $total item(s)? [y/N] " ans
+        [[ "$ans" =~ ^[Yy]$ ]] && > "$DATA_FILE" && \
+            echo -e "${GREEN}✔  Cleared.${RESET}" || echo -e "${DIM}Aborted.${RESET}"
+        ;;
+
+    list|ls|l|"")
+        list_items
+        ;;
+
+    edit)
+        "${EDITOR:-${VISUAL:-nano}}" "$DATA_FILE"
+        ;;
+
+    -h|--help)
+        usage ;;
+
+    *)
+        # Treat bare number as 'done N'
+        if [[ "$cmd" =~ ^[0-9]+$ ]]; then
+            text=$(get_item_text "$cmd")
+            set_status "$cmd" "done" && \
+                echo -e "  ${GREEN}✔${RESET}  ${DIM}[$cmd]${RESET} ${DIM}${text}${RESET}"
+        else
+            # Treat as 'add' with all args
+            ensure_file
+            ts=$(date '+%Y-%m-%d')
+            item="$cmd${*:+ $*}"
+            echo "todo|$item|$ts" >> "$DATA_FILE"
+            n=$(wc -l < "$DATA_FILE")
+            echo -e "  ${GREEN}+${RESET}  ${BOLD}[$n]${RESET} $item"
+        fi
+        ;;
+esac

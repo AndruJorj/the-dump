@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# git-summary — one-line summary of the current git repository.
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"
+CYAN="\033[36m"; MAGENTA="\033[35m"
+
+if ! git rev-parse --git-dir &>/dev/null; then
+    echo "git-summary: not inside a git repository." >&2
+    exit 1
+fi
+
+# Branch / detached HEAD
+branch=$(git symbolic-ref --short HEAD 2>/dev/null)
+if [[ -z "$branch" ]]; then
+    branch="(detached @ $(git rev-parse --short HEAD 2>/dev/null))"
+fi
+
+# Upstream tracking info
+upstream=$(git rev-parse --abbrev-ref '@{upstream}' 2>/dev/null)
+ahead=0; behind=0
+if [[ -n "$upstream" ]]; then
+    read -r ahead behind < <(git rev-list --left-right --count "HEAD...${upstream}" 2>/dev/null)
+fi
+
+# Staged, unstaged, untracked, stash
+staged=$(git diff --cached --name-only 2>/dev/null | wc -l | tr -d ' ')
+unstaged=$(git diff --name-only 2>/dev/null | wc -l | tr -d ' ')
+untracked=$(git ls-files --others --exclude-standard 2>/dev/null | wc -l | tr -d ' ')
+stash=$(git stash list 2>/dev/null | wc -l | tr -d ' ')
+
+# Last commit
+last_msg=$(git log -1 --pretty=format:"%s" 2>/dev/null | cut -c1-50)
+last_age=$(git log -1 --pretty=format:"%cr" 2>/dev/null)
+
+# Repo name
+repo=$(basename "$(git rev-parse --show-toplevel 2>/dev/null)")
+
+# Compose output
+printf "${BOLD}${CYAN}%s${RESET}" "$repo"
+printf "  ${BOLD}${MAGENTA}⎇  %s${RESET}" "$branch"
+
+[[ $ahead  -gt 0 ]] && printf "  ${GREEN}↑%d${RESET}" "$ahead"
+[[ $behind -gt 0 ]] && printf "  ${RED}↓%d${RESET}" "$behind"
+
+printf "  "
+[[ $staged   -gt 0 ]] && printf "${GREEN}●%d staged${RESET}  " "$staged"
+[[ $unstaged -gt 0 ]] && printf "${YELLOW}~%d modified${RESET}  " "$unstaged"
+[[ $untracked -gt 0 ]] && printf "${DIM}?%d untracked${RESET}  " "$untracked"
+[[ $stash   -gt 0 ]] && printf "${CYAN}⚑%d stash${RESET}  " "$stash"
+
+if [[ -n "$last_msg" ]]; then
+    printf "\n${DIM}  last: \"%s\" — %s${RESET}" "$last_msg" "$last_age"
+fi
+printf "\n"
+
+# Optional: show working-tree summary
+if [[ "$1" == "-v" || "$1" == "--verbose" ]]; then
+    echo ""
+    git status -s | head -20
+fi

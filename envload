@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# envload — safely load a .env file into the current shell session.
+#
+# Usage (the only correct way to load vars into the current shell):
+#   eval "$(envload .env)"
+#
+# Or add as a shell function in ~/.bashrc / ~/.zshrc:
+#   envload() { eval "$(command envload "$@")"; }
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"; CYAN="\033[36m"
+
+usage() {
+    cat <<'EOF'
+envload — load a .env file into the current shell
+
+Usage:
+  eval "$(envload [OPTIONS] [FILE])"   # load into current shell
+  envload --print [FILE]               # print what would be exported
+  envload --check [FILE]               # validate .env syntax only
+  envload --unload [FILE]              # generate unset commands
+
+Options:
+  --print         Show the export statements (don't eval)
+  --check         Validate syntax, report errors, exit 1 on any error
+  --unload        Generate 'unset VAR' for each key (use with eval)
+  --no-export     Generate 'VAR=value' instead of 'export VAR=value'
+  --overwrite     Overwrite existing env vars (default: skip if already set)
+  --prefix PREFIX Only load keys starting with PREFIX
+  -q, --quiet     Suppress all stderr output
+  -h, --help      This help
+
+Supported .env syntax:
+  KEY=value           plain value
+  KEY="value"         double-quoted (escape sequences: \n \t \")
+  KEY='value'         single-quoted (literal, no escaping)
+  export KEY=value    'export' keyword is accepted and stripped
+  # comment           lines starting with # are ignored
+  KEY=               empty value is valid
+
+Examples:
+  eval "$(envload .env)"
+  eval "$(envload --overwrite .env.local)"
+  eval "$(envload --unload .env)"
+  envload --check .env.production && deploy.sh
+EOF
+    exit 0
+}
+
+# ── Argument parsing ─────────────────────────────────────────────────────────
+MODE="export"        # export | print | check | unload
+FILE=".env"
+OVERWRITE=0; NO_EXPORT=0; PREFIX=""; QUIET=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --print)    MODE="print";  shift ;;
+        --check)    MODE="check";  shift ;;
+        --unload)   MODE="unload"; shift ;;
+        --no-export) NO_EXPORT=1;  shift ;;
+        --overwrite) OVERWRITE=1;  shift ;;
+        --prefix)   PREFIX="$2";   shift 2 ;;
+        -q|--quiet) QUIET=1;       shift ;;
+        -h|--help)  usage ;;
+        -*)         echo "envload: unknown option '$1'. Try --help." >&2; exit 1 ;;
+        *)          FILE="$1";     shift ;;
+    esac
+done
+
+# ── Read and parse the .env file ─────────────────────────────────────────────
+if [[ ! -f "$FILE" ]]; then
+    echo "# envload: file not found: $FILE" >&2
+    [[ $MODE == "check" ]] && exit 1
+    exit 0
+fi
+
+errors=0; loaded=0; skipped=0; lineno=0
+declare -a output_lines
+
+while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+    lineno=$(( lineno + 1 ))
+    line="$raw_line"
+
+    # Strip BOM on first line
+    line="${line#$'\xef\xbb\xbf'}"
+    # Strip leading whitespace
+    line="${line#"${line%%[! ]*}"}"
+
+    # Skip blank lines and comments
+    [[ -z "$line" || "$line" == \#* ]] && continue
+
+    # Strip optional leading 'export '
+    line="${line#export }"
+
+    # Must be KEY=... form
+    if [[ "$line" != *=* ]]; then
+        [[ $QUIET -eq 0 ]] && echo "envload: ${FILE}:${lineno}: syntax error: no '=' found: ${line}" >&2
+        errors=$(( errors + 1 )); continue
+    fi
+
+    key="${line%%=*}"
+    val="${line#*=}"
+
+    # Validate key: must be [A-Za-z_][A-Za-z0-9_]*
+    if [[ ! "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+        [[ $QUIET -eq 0 ]] && echo "envload: ${FILE}:${lineno}: invalid key name: '${key}'" >&2
+        errors=$(( errors + 1 )); continue
+    fi
+
+    # Prefix filter
+    if [[ -n "$PREFIX" && "$key" != ${PREFIX}* ]]; then
+        continue
+    fi
+
+    # Parse value quoting
+    if [[ "$val" == '"'*'"' ]]; then
+        # Double-quoted: process escape sequences
+        val="${val:1:${#val}-2}"
+        val="${val//\\\"/\"}"
+        val="${val//\\n/$'\n'}"
+        val="${val//\\t/$'\t'}"
+        val="${val//\\\\/\\}"
+    elif [[ "$val" == "'"*"'" ]]; then
+        # Single-quoted: literal
+        val="${val:1:${#val}-2}"
+    fi
+    # Unquoted: strip inline comment (# preceded by space)
+    # (only for unquoted values)
+
+    case "$MODE" in
+        check)
+            [[ $QUIET -eq 0 ]] && echo -e "${GREEN}✔${RESET}  ${key}=${DIM}${val:0:40}…${RESET}" >&2
+            ;;
+        unload)
+            output_lines+=("unset ${key}")
+            ;;
+        export|print)
+            if [[ $OVERWRITE -eq 0 ]] && [[ -v "$key" ]]; then
+                skipped=$(( skipped + 1 ))
+                [[ $QUIET -eq 0 ]] && echo "# envload: ${key} already set, skipping (use --overwrite)" >&2
+                continue
+            fi
+            prefix_kw="export "
+            [[ $NO_EXPORT -eq 1 ]] && prefix_kw=""
+            # Properly escape value for eval safety
+            safe_val=$(printf '%s' "$val" | sed "s/'/'\\\\''/g")
+            output_lines+=("${prefix_kw}${key}='${safe_val}'")
+            loaded=$(( loaded + 1 ))
+            ;;
+    esac
+done < "$FILE"
+
+# ── Output ────────────────────────────────────────────────────────────────────
+[[ $MODE == "check" ]] && {
+    [[ $errors -gt 0 ]] && {
+        [[ $QUIET -eq 0 ]] && echo -e "${RED}envload: ${errors} error(s) in ${FILE}.${RESET}" >&2
+        exit 1
+    }
+    [[ $QUIET -eq 0 ]] && echo -e "${GREEN}envload: ${FILE} looks valid.${RESET}" >&2
+    exit 0
+}
+
+printf '%s\n' "${output_lines[@]}"
+
+[[ $QUIET -eq 0 && $MODE == "print" ]] && {
+    echo "# envload: loaded=${loaded} skipped=${skipped} errors=${errors}" >&2
+}
+[[ $errors -gt 0 ]] && exit 1
+exit 0

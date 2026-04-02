@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""yamlpeek — inspect YAML structure at a glance. Uses only stdlib (no PyYAML needed)."""
+import sys, re, argparse, os
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"; ITALIC="\033[3m"
+CYAN="\033[36m"; YELLOW="\033[33m"; GREEN="\033[32m"; BLUE="\033[34m"
+
+# ── Minimal YAML parser (handles common config patterns) ──────────────────────
+# Supports: scalars, quoted strings, block mappings, block sequences, multiline.
+# Does NOT support: anchors, tags, flow style complex nesting, multi-doc.
+
+def parse_yaml(text):
+    """Parse simple YAML into Python objects (good enough for config inspection)."""
+    lines = text.splitlines()
+
+    def parse_value(val):
+        v = val.strip()
+        if not v: return None
+        if v.lower() in ("true","yes","on"):  return True
+        if v.lower() in ("false","no","off"): return False
+        if v.lower() in ("null","~",""):      return None
+        if v.startswith('"') and v.endswith('"'): return v[1:-1]
+        if v.startswith("'") and v.endswith("'"): return v[1:-1]
+        try:  return int(v)
+        except ValueError: pass
+        try:  return float(v)
+        except ValueError: pass
+        return v
+
+    def get_indent(line):
+        return len(line) - len(line.lstrip())
+
+    def parse_block(idx, base_indent):
+        result = None
+        while idx < len(lines):
+            line = lines[idx]
+            raw  = line.rstrip()
+            if not raw or raw.lstrip().startswith("#"):
+                idx += 1; continue
+            indent = get_indent(raw)
+            if indent < base_indent:
+                break
+            stripped = raw.lstrip()
+            if stripped.startswith("- ") or stripped == "-":
+                # Sequence
+                if not isinstance(result, list): result = []
+                val_part = stripped[2:].strip()
+                if val_part:
+                    if ":" in val_part and not val_part.startswith('"'):
+                        # inline mapping in list — parse as nested
+                        sub, idx = parse_block(idx+1, indent+2)
+                        k2, _, v2 = val_part.partition(":")
+                        entry = {k2.strip(): parse_value(v2)} if v2.strip() else {}
+                        if sub: entry.update(sub if isinstance(sub,dict) else {})
+                        result.append(entry)
+                    else:
+                        result.append(parse_value(val_part))
+                        idx += 1
+                else:
+                    sub, idx = parse_block(idx+1, indent+2)
+                    result.append(sub)
+            elif ":" in stripped:
+                # Mapping
+                if not isinstance(result, dict): result = {}
+                k, _, rest = stripped.partition(":")
+                k = k.strip().rstrip()
+                rest = rest.strip()
+                if rest and not rest.startswith("#"):
+                    result[k] = parse_value(rest)
+                    idx += 1
+                else:
+                    idx += 1
+                    sub, idx = parse_block(idx, indent+1)
+                    result[k] = sub
+            else:
+                idx += 1
+        return result, idx
+
+    try:
+        obj, _ = parse_block(0, 0)
+        return obj
+    except Exception:
+        return None
+
+# ── Display ────────────────────────────────────────────────────────────────────
+
+def type_label(v):
+    if isinstance(v, dict):  return f"{CYAN}{{…}} {len(v)} key{'s' if len(v)!=1 else ''}{RESET}"
+    if isinstance(v, list):  return f"{YELLOW}[…] {len(v)} item{'s' if len(v)!=1 else ''}{RESET}"
+    if isinstance(v, str):   return f"{GREEN}'{v[:60]}{'…' if len(v)>60 else ''}'{RESET}"
+    if isinstance(v, bool):  return f"{BLUE}{'true' if v else 'false'}{RESET}"
+    if v is None:            return f"{DIM}null{RESET}"
+    return f"{BOLD}{v}{RESET}"
+
+def peek(obj, depth=0, max_depth=2):
+    indent = "  " * depth
+    if isinstance(obj, dict):
+        items = list(obj.items())
+        for i, (k, v) in enumerate(items):
+            conn = "└─" if i == len(items)-1 else "├─"
+            print(f"{indent}{conn} {BOLD}{k}{RESET}: {type_label(v)}")
+            if depth < max_depth-1 and isinstance(v, (dict,list)) and v:
+                peek(v, depth+1, max_depth)
+    elif isinstance(obj, list):
+        shown = min(len(obj), 5)
+        for i in range(shown):
+            conn = "└─" if i == shown-1 and shown == len(obj) else "├─"
+            print(f"{indent}{conn} [{i}]: {type_label(obj[i])}")
+            if depth < max_depth-1 and isinstance(obj[i], (dict,list)):
+                peek(obj[i], depth+1, max_depth)
+        if len(obj) > shown:
+            print(f"{indent}  {DIM}… and {len(obj)-shown} more{RESET}")
+
+def main():
+    p = argparse.ArgumentParser(
+        description="yamlpeek — inspect YAML file structure at a glance",
+        epilog="Examples:\n  yamlpeek docker-compose.yml\n  yamlpeek .github/workflows/ci.yml --depth 3\n  cat values.yaml | yamlpeek -")
+    p.add_argument("file",          help="YAML file (or - for stdin)")
+    p.add_argument("--depth","-d",  type=int, default=2, help="expansion depth (default 2)")
+    p.add_argument("--key","-k",    default=None,         help="show only under this top-level key")
+    p.add_argument("--raw",         action="store_true",  help="print raw value at --key path")
+    args = p.parse_args()
+
+    try:
+        src = sys.stdin if args.file == "-" else open(args.file)
+        text = src.read()
+        if args.file != "-": src.close()
+    except FileNotFoundError:
+        print(f"yamlpeek: not found: {args.file}", file=sys.stderr); sys.exit(1)
+
+    data = parse_yaml(text)
+
+    if data is None:
+        print(f"{YELLOW}yamlpeek: could not parse YAML (complex syntax?){RESET}", file=sys.stderr)
+        # Fall back to showing raw structure hints
+        print(f"{DIM}First 20 lines:{RESET}")
+        for line in text.splitlines()[:20]: print(f"  {line}")
+        sys.exit(1)
+
+    size = len(text)
+    size_str = f"{os.path.getsize(args.file)} bytes" if args.file != "-" else f"{size} bytes"
+    root_type = "map" if isinstance(data,dict) else ("list" if isinstance(data,list) else type(data).__name__)
+
+    if args.key:
+        if not isinstance(data, dict) or args.key not in data:
+            print(f"yamlpeek: key '{args.key}' not found", file=sys.stderr); sys.exit(1)
+        data = data[args.key]
+        if args.raw:
+            import json
+            print(json.dumps(data, indent=2, ensure_ascii=False, default=str)); return
+
+    print(f"\n{BOLD}yamlpeek{RESET}  {DIM}{args.file}{RESET}  ({root_type}, {size_str})\n")
+    peek(data, max_depth=args.depth)
+    print()
+
+if __name__ == "__main__":
+    main()

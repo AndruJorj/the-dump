@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""pomodoro — Pomodoro timer with floating countdown and desktop notifications.
+Deps: tkinter (stdlib) + notify-send (optional).
+"""
+import tkinter as tk
+import sys, time, threading, subprocess, shutil, argparse, signal, math
+
+RESET="\033[0m"
+
+def notify(title, body, urgency="normal"):
+    if shutil.which("notify-send"):
+        subprocess.call(["notify-send", f"--urgency={urgency}", title, body],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def bell(root, n=1):
+    for _ in range(n):
+        root.bell()
+        time.sleep(0.25)
+
+def fmt(secs):
+    m, s = divmod(max(0, int(secs)), 60)
+    return f"{m:02d}:{s:02d}"
+
+PHASES = {
+    "work":       {"label":"Focus",       "fg":"#e0e0e0", "ring":"#44aa66"},
+    "short_break":{"label":"Short Break", "fg":"#aaddff", "ring":"#4488cc"},
+    "long_break": {"label":"Long Break",  "fg":"#ffddaa", "ring":"#cc8844"},
+}
+
+def main():
+    p = argparse.ArgumentParser(description="pomodoro — Pomodoro focus timer")
+    p.add_argument("--work",        "-w", type=int, default=25, help="work minutes (default 25)")
+    p.add_argument("--short-break", "-s", type=int, default=5,  help="short break (default 5)")
+    p.add_argument("--long-break",  "-l", type=int, default=15, help="long break after N rounds (default 15)")
+    p.add_argument("--sessions",    "-n", type=int, default=4,  help="sessions before long break (default 4)")
+    p.add_argument("--pos",               default="NE",         help="corner NE/NW/SE/SW")
+    p.add_argument("--size",              type=int, default=20, help="font size (default 20)")
+    p.add_argument("--opacity",           type=float, default=0.92)
+    args = p.parse_args()
+
+    DURATIONS = {
+        "work":       args.work * 60,
+        "short_break":args.short_break * 60,
+        "long_break": args.long_break * 60,
+    }
+
+    state = {
+        "phase":    "work",
+        "session":  1,
+        "remaining":DURATIONS["work"],
+        "running":  False,
+        "total":    args.work * 60,
+    }
+
+    root = tk.Tk()
+    root.title("pomodoro")
+    root.overrideredirect(True)
+    root.attributes("-topmost", True)
+    try: root.attributes("-alpha", args.opacity)
+    except: pass
+    root.configure(bg="#111111")
+
+    # Canvas for ring + time
+    SZ = args.size * 5
+    canvas = tk.Canvas(root, width=SZ, height=SZ, bg="#111111",
+                       highlightthickness=0)
+    canvas.pack(padx=4, pady=4)
+
+    ring_bg  = canvas.create_arc(10,10,SZ-10,SZ-10, start=90, extent=360,
+                                  style="arc", outline="#333333", width=6)
+    ring_fg  = canvas.create_arc(10,10,SZ-10,SZ-10, start=90, extent=360,
+                                  style="arc", outline="#44aa66", width=6)
+    time_txt = canvas.create_text(SZ//2, SZ//2 - 8, text="25:00",
+                                   fill="#e0e0e0",
+                                   font=("Monospace", args.size+2, "bold"))
+    phase_txt= canvas.create_text(SZ//2, SZ//2 + 14, text="Focus",
+                                   fill="#888888",
+                                   font=("Monospace", args.size//2))
+    sess_txt = canvas.create_text(SZ//2, SZ-16, text="1/4",
+                                   fill="#555555",
+                                   font=("Monospace", args.size//2 - 1))
+
+    btn_frame = tk.Frame(root, bg="#111111")
+    btn_frame.pack(fill="x", padx=4, pady=(0,4))
+
+    btn_style = {"bg":"#222222","fg":"#cccccc","relief":"flat",
+                 "font":("Monospace", args.size//2+1),
+                 "padx":6,"pady":2,"cursor":"hand2",
+                 "activebackground":"#333333","activeforeground":"#ffffff"}
+
+    btn_start = tk.Button(btn_frame, text="▶", **btn_style)
+    btn_skip  = tk.Button(btn_frame, text="⏭", **btn_style)
+    btn_reset = tk.Button(btn_frame, text="↺",  **btn_style)
+    for b in (btn_start, btn_skip, btn_reset):
+        b.pack(side="left", expand=True, fill="x")
+
+    def redraw():
+        phase   = state["phase"]
+        rem     = state["remaining"]
+        total   = state["total"]
+        ph_info = PHASES[phase]
+        frac    = max(0, rem / total) if total > 0 else 0
+        extent  = -360 * frac
+
+        canvas.itemconfigure(ring_fg, extent=extent, outline=ph_info["ring"])
+        canvas.itemconfigure(time_txt, text=fmt(rem),  fill=ph_info["fg"])
+        canvas.itemconfigure(phase_txt, text=ph_info["label"])
+        canvas.itemconfigure(sess_txt,
+                             text=f"{state['session']}/{args.sessions}")
+        btn_start.configure(text="⏸" if state["running"] else "▶")
+
+    def advance_phase():
+        cur = state["phase"]
+        if cur == "work":
+            sn = state["session"]
+            if sn >= args.sessions:
+                state["phase"]   = "long_break"
+                state["session"] = 1
+                notify("Pomodoro", "Time for a long break!", "normal")
+            else:
+                state["phase"]   = "short_break"
+                state["session"] = sn + 1
+                notify("Pomodoro", "Short break time!", "normal")
+        else:
+            state["phase"] = "work"
+            notify("Pomodoro", "Back to work!", "normal")
+        state["total"]     = DURATIONS[state["phase"]]
+        state["remaining"] = state["total"]
+        state["running"]   = True
+        root.after(0, redraw)
+
+    _timer_thread = [None]
+
+    def timer_loop():
+        while state["running"]:
+            time.sleep(1)
+            if not state["running"]: break
+            state["remaining"] -= 1
+            root.after(0, redraw)
+            if state["remaining"] <= 0:
+                state["running"] = False
+                threading.Thread(target=lambda: bell(root, 3), daemon=True).start()
+                root.after(200, advance_phase)
+                break
+
+    def toggle_start():
+        state["running"] = not state["running"]
+        redraw()
+        if state["running"]:
+            _timer_thread[0] = threading.Thread(target=timer_loop, daemon=True)
+            _timer_thread[0].start()
+
+    def skip():
+        state["running"] = False
+        time.sleep(0.05)
+        advance_phase()
+
+    def reset():
+        state["running"]   = False
+        state["phase"]     = "work"
+        state["session"]   = 1
+        state["total"]     = DURATIONS["work"]
+        state["remaining"] = DURATIONS["work"]
+        root.after(100, redraw)
+
+    btn_start.configure(command=toggle_start)
+    btn_skip.configure(command=skip)
+    btn_reset.configure(command=reset)
+
+    _drag = {}
+    def on_press(e):  _drag["x"]=e.x; _drag["y"]=e.y
+    def on_drag(e):
+        root.geometry(f"+{root.winfo_x()+e.x-_drag['x']}+{root.winfo_y()+e.y-_drag['y']}")
+    canvas.bind("<ButtonPress-2>", on_press)
+    canvas.bind("<B2-Motion>",     on_drag)
+    root.bind("<ButtonPress-3>",   lambda e: root.destroy())
+    root.bind("<Escape>",          lambda e: root.destroy())
+
+    def place():
+        root.update_idletasks()
+        w = root.winfo_reqwidth(); h = root.winfo_reqheight()
+        sw = root.winfo_screenwidth(); sh = root.winfo_screenheight()
+        m  = 10
+        coords = {"NE":(sw-w-m,m),"NW":(m,m),"SE":(sw-w-m,sh-h-40),"SW":(m,sh-h-40)}
+        x, y = coords.get(args.pos.upper(),(sw-w-m,m))
+        root.geometry(f"{w}x{h}+{x}+{y}")
+
+    redraw(); place()
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()

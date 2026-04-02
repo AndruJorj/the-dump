@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""watchdiff — watch a file and print only what changed, as it happens."""
+import sys, os, time, difflib, signal, argparse, shutil
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; CYAN="\033[36m"; YELLOW="\033[33m"
+
+def read_file(path):
+    try:
+        with open(path, "r", errors="replace") as f:
+            return f.readlines()
+    except FileNotFoundError:
+        return None
+    except PermissionError:
+        return []
+
+def diff_lines(old, new, context=3):
+    """Return coloured unified diff lines."""
+    result = []
+    matcher = difflib.unified_diff(old, new, n=context, lineterm="")
+    for line in matcher:
+        if line.startswith("+++") or line.startswith("---"):
+            result.append(f"{DIM}{line.rstrip()}{RESET}")
+        elif line.startswith("@@"):
+            result.append(f"{CYAN}{line.rstrip()}{RESET}")
+        elif line.startswith("+"):
+            result.append(f"{GREEN}{line.rstrip()}{RESET}")
+        elif line.startswith("-"):
+            result.append(f"{RED}{line.rstrip()}{RESET}")
+        else:
+            result.append(f"{DIM}{line.rstrip()}{RESET}")
+    return result
+
+def fmt_size(n):
+    for unit in ("B","K","M","G"):
+        if n < 1024: return f"{n:.0f}{unit}"
+        n /= 1024
+    return f"{n:.1f}G"
+
+def main():
+    p = argparse.ArgumentParser(description="watchdiff — watch a file, show only changes")
+    p.add_argument("file",              help="file to watch")
+    p.add_argument("-i","--interval",   type=float, default=1.0, help="poll interval s (default 1)")
+    p.add_argument("-c","--context",    type=int,   default=3,   help="context lines (default 3)")
+    p.add_argument("--full", "-f",      action="store_true",     help="print full file on each change")
+    p.add_argument("--timestamps","-t", action="store_true",     help="show timestamp on each diff")
+    args = p.parse_args()
+
+    path = args.file
+    signal.signal(signal.SIGINT,  lambda s, f: (print(f"\n{DIM}watchdiff: stopped.{RESET}"), sys.exit(0)))
+    signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
+
+    print(f"{BOLD}watchdiff{RESET}  {CYAN}{path}{RESET}  "
+          f"{DIM}interval={args.interval}s  context={args.context}{RESET}")
+    print(f"{DIM}Waiting for changes… Ctrl-C to stop.{RESET}\n")
+
+    old_lines = read_file(path)
+    if old_lines is None:
+        print(f"{YELLOW}⚠  File does not exist yet — will appear when created.{RESET}")
+        old_lines = []
+
+    old_mtime = None
+    try:
+        old_mtime = os.path.getmtime(path)
+    except FileNotFoundError:
+        pass
+
+    change_count = 0
+
+    while True:
+        time.sleep(args.interval)
+        try:
+            mtime = os.path.getmtime(path)
+        except FileNotFoundError:
+            mtime = None
+
+        if mtime == old_mtime:
+            continue
+
+        new_lines = read_file(path)
+        if new_lines is None:
+            print(f"{RED}✘  {path} was deleted.{RESET}")
+            old_lines  = []
+            old_mtime  = None
+            continue
+
+        old_mtime = mtime
+        change_count += 1
+        ts  = time.strftime("%H:%M:%S")
+        sz  = fmt_size(os.path.getsize(path))
+        cols = shutil.get_terminal_size().columns
+
+        print(f"{DIM}{'─'*cols}{RESET}")
+        header = f"{BOLD}change #{change_count}{RESET}"
+        if args.timestamps:
+            header += f"  {DIM}{ts}{RESET}"
+        header += f"  {DIM}{sz}  {len(new_lines)} lines{RESET}"
+        print(header)
+
+        if args.full:
+            for line in new_lines:
+                print(f"{GREEN}{line.rstrip()}{RESET}")
+        else:
+            diffs = diff_lines(old_lines, new_lines, args.context)
+            if diffs:
+                print("\n".join(diffs))
+            else:
+                print(f"{DIM}(metadata changed but content identical){RESET}")
+
+        old_lines = new_lines
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""keypress-visualiser — show the last pressed key in a floating overlay.
+X11: uses xinput or python-xlib.  Falls back to a tkinter grab (less reliable).
+"""
+import tkinter as tk
+import sys, subprocess, shutil, threading, time, re, argparse
+
+FADE_AFTER = 1.8   # seconds before the overlay fades
+
+def main():
+    p = argparse.ArgumentParser(description="keypress-visualiser")
+    p.add_argument("--pos",    default="S",    help="position: N S E W NE NW SE SW center")
+    p.add_argument("--size",   default=36, type=int)
+    p.add_argument("--fg",     default="#ffffff")
+    p.add_argument("--bg",     default="#222222")
+    p.add_argument("--fade",   default=FADE_AFTER, type=float, help="seconds to show key")
+    p.add_argument("--opacity",default=0.82, type=float)
+    args = p.parse_args()
+
+    root = tk.Tk()
+    root.title("keypress-visualiser")
+    root.overrideredirect(True)
+    root.attributes("-topmost", True)
+    try: root.attributes("-alpha", 0.0)  # start invisible
+    except: pass
+    root.configure(bg=args.bg)
+
+    key_var = tk.StringVar(value="")
+    lbl = tk.Label(root, textvariable=key_var,
+                   fg=args.fg, bg=args.bg,
+                   font=("Monospace", args.size, "bold"),
+                   padx=16, pady=10)
+    lbl.pack()
+
+    _hide_timer = [None]
+    _alpha_step = [0]
+
+    def show_key(name):
+        key_var.set(name)
+        root.update_idletasks()
+        place(root, args.pos)
+        try: root.attributes("-alpha", args.opacity)
+        except: pass
+        if _hide_timer[0]:
+            root.after_cancel(_hide_timer[0])
+        _hide_timer[0] = root.after(int(args.fade * 1000), hide_key)
+
+    def hide_key():
+        try: root.attributes("-alpha", 0.0)
+        except: pass
+
+    def place(r, pos):
+        r.update_idletasks()
+        w = r.winfo_reqwidth(); h = r.winfo_reqheight()
+        sw = r.winfo_screenwidth(); sh = r.winfo_screenheight()
+        m = 30
+        pos = pos.upper()
+        coords = {
+            "N":      (sw//2 - w//2,         m),
+            "S":      (sw//2 - w//2,         sh - h - 60),
+            "E":      (sw - w - m,            sh//2 - h//2),
+            "W":      (m,                     sh//2 - h//2),
+            "NE":     (sw - w - m,            m),
+            "NW":     (m,                     m),
+            "SE":     (sw - w - m,            sh - h - 60),
+            "SW":     (m,                     sh - h - 60),
+            "CENTER": (sw//2 - w//2,          sh//2 - h//2),
+        }
+        x, y = coords.get(pos, (sw//2 - w//2, sh - h - 60))
+        r.geometry(f"+{x}+{y}")
+
+    root.bind("<Escape>", lambda e: sys.exit(0))
+    root.bind("<ButtonPress-3>", lambda e: sys.exit(0))
+
+    # ── Input source ──────────────────────────────────────────────────────────
+    # Try xinput (X11) in a background thread
+
+    SPECIAL = {
+        "Return":"↵ Enter","BackSpace":"⌫","Tab":"⇥ Tab","Escape":"Esc",
+        "space":"␣","Delete":"Del","Insert":"Ins","Home":"Home","End":"End",
+        "Prior":"PgUp","Next":"PgDn","Left":"←","Right":"→","Up":"↑","Down":"↓",
+        "ctrl_l":"Ctrl","ctrl_r":"Ctrl","alt_l":"Alt","alt_r":"Alt",
+        "shift_l":"Shift","shift_r":"Shift","super_l":"Super","super_r":"Super",
+        "caps_lock":"CapsLk","F1":"F1","F2":"F2","F3":"F3","F4":"F4",
+        "F5":"F5","F6":"F6","F7":"F7","F8":"F8","F9":"F9","F10":"F10",
+        "F11":"F11","F12":"F12",
+    }
+
+    def pretty(name):
+        return SPECIAL.get(name, name.replace("_", " "))
+
+    def xinput_thread():
+        """Listen to all keyboards via xinput."""
+        try:
+            # Find all keyboard device IDs
+            out = subprocess.check_output(["xinput", "list", "--short"], text=True)
+            ids = re.findall(r'id=(\d+)', out)
+            # Only keyboards (those with key events)
+            kbd_ids = []
+            for did in ids:
+                try:
+                    caps = subprocess.check_output(
+                        ["xinput", "list-props", did], text=True, stderr=subprocess.DEVNULL)
+                    if "key" in caps.lower() or "keyboard" in caps.lower():
+                        kbd_ids.append(did)
+                except: pass
+            if not kbd_ids:
+                return False
+            procs = [subprocess.Popen(
+                        ["xinput", "test", did],
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                     for did in kbd_ids[:4]]
+
+            import select
+            while True:
+                rlist = [p.stdout for p in procs if p.stdout]
+                r, _, _ = select.select(rlist, [], [], 0.5)
+                for fd in r:
+                    line = fd.readline().strip()
+                    m = re.search(r'key press\s+\d+\s+\((\S+)\)', line)
+                    if m:
+                        root.after(0, show_key, pretty(m.group(1)))
+        except Exception:
+            return False
+        return True
+
+    def fallback_thread():
+        """Tkinter grab — only sees keys when the tiny window has focus."""
+        root.attributes("-alpha", args.opacity)
+        place(root, args.pos)
+        key_var.set("(click here first)")
+        def on_key(e):
+            name = e.keysym
+            show_key(pretty(name))
+        root.bind_all("<KeyPress>", on_key)
+        root.focus_force()
+
+    if shutil.which("xinput") and os.environ.get("DISPLAY"):
+        t = threading.Thread(target=xinput_thread, daemon=True)
+        t.start()
+    else:
+        import os
+        fallback_thread()
+
+    place(root, args.pos)
+    root.mainloop()
+
+if __name__ == "__main__":
+    import os
+    main()

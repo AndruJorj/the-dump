@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# unixkit — unified dispatcher for the unixkit tool suite.
+# Discovers tools in $UNIXKIT_PATH or alongside this script, then exec's them.
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; CYAN="\033[36m"; RED="\033[31m"
+
+VERSION="1.0.0"
+
+# ── Tool registry ──────────────────────────────────────────────────────────────
+# Categories and brief descriptions (kept minimal — each tool has --help)
+declare -A TOOL_DESC=(
+    # Wave 1
+    [portping]="Check if a TCP port is open"
+    [lastcmd]="Last meaningful shell command from history"
+    [jsonpeek]="Inspect JSON structure at a glance"
+    [cliphist]="Clipboard history manager"
+    [weatherlite]="One-line weather from wttr.in"
+    [pathclean]="Deduplicate and sanitise \$PATH"
+    [fsize]="File sizes sorted, human-readable"
+    [mdpreview]="Render Markdown in the terminal"
+    [timerbar]="Countdown timer with progress bar"
+    [git-summary]="One-line git repo summary"
+    [pixelclock]="Tiny always-on-top clock window"
+    [colordrop]="Click screen pixel → hex colour"
+    [micmute-indicator]="Floating microphone mute status"
+    [keypress-visualiser]="Show last pressed key in overlay"
+    [focus-dot]="Subtle dot near cursor while typing"
+    [zenmode]="Toggle focus mode"
+    [coinflip]="Coin flip with ASCII animation"
+    [moodlog]="Log a single-word mood with timestamp"
+    [randline]="Random line from a file"
+    [burncpu]="Controlled CPU load generator"
+    [cpupulse]="Live CPU usage bars"
+    [memtop]="Top memory-consuming processes"
+    [netblink]="Blink symbol on network traffic"
+    [battwarn]="Alert on low battery"
+    [oneline-server]="Serve current directory over HTTP"
+    [retry]="Retry command until success"
+    [watchdiff]="Watch a file, print only changes"
+    [stdin-notify]="Notify when a command completes"
+    # Wave 2 batch 1
+    [csvpeek]="Inspect CSV structure and stats"
+    [wordfreq]="Word frequency analysis"
+    [dedupe]="Remove duplicate lines, preserve order"
+    [hexlite]="Hex+ASCII file dump"
+    [indent]="Detect or convert indentation style"
+    [todogrep]="Find TODO/FIXME annotations in code"
+    [envload]="Load a .env file into the shell"
+    [portlist]="List all listening ports"
+    [httptest]="HTTP request tester with colour output"
+    [hashfile]="Compute and compare file hashes"
+    [certcheck]="Check TLS certificate expiry"
+    [dnscheck]="DNS record lookup"
+    [wifi-info]="Current WiFi connection details"
+    [lanmap]="Scan local network for live hosts"
+    [bandwidth]="Real-time network bandwidth display"
+    # Wave 2 batch 2
+    [pskill]="Interactive process killer"
+    [dedup-files]="Find duplicate files by content hash"
+    [snapdiff]="Snapshot directory; diff it later"
+    [openfiles]="Files opened by a process"
+    [daysuntil]="Days until/since a date"
+    [worktime]="Simple time tracker"
+    [epoch]="Convert Unix timestamps ↔ human dates"
+    [crontab-peek]="Crontab in plain English"
+    [cacherun]="Cache command output by TTL"
+    [parallel-lite]="Parallel command execution"
+    [alertwatch]="Watch file/command for pattern; notify"
+    [hookfire]="Send webhooks from the shell"
+    [volume-knob]="Floating volume control overlay"
+    [pomodoro]="Pomodoro timer with notifications"
+    [darkmode]="Toggle dark/light mode"
+    [typetest]="Terminal typing speed test"
+    [asciibanner]="Large block-letter text renderer"
+    # Wave 3 batch 1
+    [columnify]="Align text into clean columns"
+    [jsonmerge]="Deep-merge JSON files"
+    [jsonpath]="Extract values from JSON"
+    [template]="Substitute {{VAR}} placeholders"
+    [yamlpeek]="Inspect YAML structure"
+    [ini-peek]="Read .ini/.cfg file structure"
+    [tree-lite]="Directory tree with sizes"
+    [find-recent]="Files modified in last N minutes/hours"
+    [archive-peek]="List archive contents without extracting"
+    [rename-bulk]="Bulk rename files with regex"
+    # Wave 3 batch 2
+    [histplot]="Visualise shell command frequency"
+    [depcheck]="Verify required commands exist"
+    [dotenv-diff]="Compare two .env files"
+    [curltime]="HTTP request with timing breakdown"
+    [secret-scan]="Scan files for leaked secrets"
+    [diskwatch]="Alert on disk usage thresholds"
+    [sysstats]="One-screen system dashboard"
+    [notepad]="Timestamped notes with search"
+    [termcolors]="Display terminal colour capabilities"
+    [linestat]="Progress bar for piped operations"
+    # Wave 3 batch 3
+    [alias-suggest]="Suggest aliases for repeated commands"
+    [pingmap]="Multi-host ping status board"
+    [tlsdump]="TLS handshake details"
+    [portforward]="Forward local port to remote host"
+    [tempwatch]="Monitor CPU/GPU temperatures"
+    [journal]="Dated journal entries with tags"
+    [checklog]="Persistent terminal checklist"
+    [palette]="Generate colour palettes"
+)
+
+declare -A TOOL_CAT=(
+    [portping]=network   [oneline-server]=network  [weatherlite]=network
+    [lanmap]=network     [bandwidth]=network       [dnscheck]=network
+    [certcheck]=network  [wifi-info]=network       [portlist]=network
+    [httptest]=network   [portforward]=network     [curltime]=network
+    [pingmap]=network    [tlsdump]=network
+    [lastcmd]=shell      [pathclean]=shell          [envload]=shell
+    [cliphist]=shell     [histplot]=shell           [alias-suggest]=shell
+    [depcheck]=shell     [dotenv-diff]=shell        [randline]=shell
+    [jsonpeek]=data      [jsonpath]=data            [jsonmerge]=data
+    [csvpeek]=data       [yamlpeek]=data            [ini-peek]=data
+    [template]=data      [hexlite]=data             [indent]=data
+    [dedupe]=data        [wordfreq]=data
+    [fsize]=files        [tree-lite]=files          [find-recent]=files
+    [archive-peek]=files [rename-bulk]=files        [dedup-files]=files
+    [snapdiff]=files     [openfiles]=files          [watchdiff]=files
+    [secret-scan]=files  [todogrep]=files
+    [cpupulse]=system    [memtop]=system            [netblink]=system
+    [battwarn]=system    [diskwatch]=system         [sysstats]=system
+    [procwatch]=system   [tempwatch]=system         [pskill]=system
+    [burncpu]=system
+    [timerbar]=tasks     [worktime]=tasks           [daysuntil]=tasks
+    [crontab-peek]=tasks [moodlog]=tasks            [notepad]=tasks
+    [journal]=tasks      [checklog]=tasks           [pomodoro]=tasks
+    [zenmode]=tasks      [retry]=tasks              [cacherun]=tasks
+    [parallel-lite]=tasks [alertwatch]=tasks        [stdin-notify]=tasks
+    [git-summary]=git    [hashfile]=dev             [portping]=dev
+    [httptest]=dev       [hookfire]=dev             [certcheck]=dev
+    [coinflip]=fun       [asciibanner]=fun          [coinflip]=fun
+    [typetest]=fun       [termcolors]=fun           [palette]=fun
+    [pixelclock]=gui     [colordrop]=gui            [micmute-indicator]=gui
+    [keypress-visualiser]=gui [focus-dot]=gui       [volume-knob]=gui
+    [darkmode]=gui       [epoch]=misc               [mdpreview]=misc
+)
+
+# ── Find a tool binary ─────────────────────────────────────────────────────────
+find_tool() {
+    local name="$1"
+    # 1. In UNIXKIT_PATH
+    if [[ -n "${UNIXKIT_PATH:-}" ]]; then
+        IFS=':' read -ra dirs <<< "$UNIXKIT_PATH"
+        for dir in "${dirs[@]}"; do
+            [[ -x "$dir/$name" ]] && echo "$dir/$name" && return
+        done
+    fi
+    # 2. Next to this script
+    local self_dir; self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    [[ -x "$self_dir/$name" ]] && echo "$self_dir/$name" && return
+    # 3. In $PATH
+    command -v "$name" 2>/dev/null && return
+    return 1
+}
+
+# ── Commands ──────────────────────────────────────────────────────────────────
+
+cmd_list() {
+    local filter_cat="${1:-}"
+    echo -e "\n${BOLD}unixkit ${VERSION}${RESET}  ${DIM}${#TOOL_DESC[@]} tools${RESET}\n"
+
+    declare -A by_cat
+    for tool in "${!TOOL_DESC[@]}"; do
+        cat="${TOOL_CAT[$tool]:-misc}"
+        by_cat[$cat]+=" $tool"
+    done
+
+    for cat in network shell data files system tasks dev git gui fun misc; do
+        tools="${by_cat[$cat]:-}"
+        [[ -z "$tools" ]] && continue
+        [[ -n "$filter_cat" && "$cat" != "$filter_cat" ]] && continue
+        echo -e "  ${CYAN}${BOLD}${cat}${RESET}"
+        for tool in $tools; do
+            path=$(find_tool "$tool" 2>/dev/null)
+            avail="${GREEN}✔${RESET}" ; [[ -z "$path" ]] && avail="${DIM}○${RESET}"
+            desc="${TOOL_DESC[$tool]:-}"
+            printf "    %s %-22s %s\n" "$avail" "$tool" "${DIM}${desc}${RESET}"
+        done
+        echo ""
+    done
+}
+
+cmd_doctor() {
+    echo -e "\n${BOLD}unixkit-doctor${RESET}\n"
+    local ok=0 missing=0
+    for tool in "${!TOOL_DESC[@]}"; do
+        path=$(find_tool "$tool" 2>/dev/null)
+        if [[ -n "$path" ]]; then
+            ok=$(( ok+1 ))
+        else
+            echo -e "  ${YELLOW}○${RESET}  ${tool}  ${DIM}(not found)${RESET}"
+            missing=$(( missing+1 ))
+        fi
+    done
+    echo ""
+    echo -e "  ${GREEN}${ok} installed${RESET}  ${YELLOW}${missing} missing${RESET}"
+    echo -e "  ${DIM}Add tools to \$UNIXKIT_PATH or install alongside this script.${RESET}\n"
+}
+
+cmd_help() {
+    cat <<EOF
+
+${BOLD}unixkit${RESET} ${VERSION} — unified tool dispatcher
+
+Usage:
+  unixkit <tool> [args...]     Run a tool
+  unixkit list [category]      List all tools (optionally filter by category)
+  unixkit doctor               Check which tools are installed
+  unixkit help [tool]          Show help for a tool
+  unixkit version              Print version
+
+Categories: network shell data files system tasks dev git gui fun misc
+
+Tool discovery order:
+  1. \$UNIXKIT_PATH  (colon-separated, like \$PATH)
+  2. Directory containing this script
+  3. \$PATH
+
+Examples:
+  unixkit portping google.com 443
+  unixkit memtop --watch
+  unixkit list network
+  unixkit help timerbar
+  UNIXKIT_PATH=~/bin/unixkit unixkit list
+
+EOF
+}
+
+# ── Main ───────────────────────────────────────────────────────────────────────
+subcmd="${1:-}"
+shift 2>/dev/null || true
+
+case "$subcmd" in
+    ""|--help|-h|help)
+        if [[ -n "$1" ]]; then
+            # unixkit help <tool>
+            tool="$1"
+            path=$(find_tool "$tool" 2>/dev/null)
+            if [[ -z "$path" ]]; then
+                echo -e "${RED}unixkit: tool '$tool' not found.${RESET}" >&2; exit 1
+            fi
+            exec "$path" --help
+        fi
+        cmd_help ;;
+    list|ls)
+        cmd_list "$@" ;;
+    doctor|check)
+        cmd_doctor ;;
+    version|-v|--version)
+        echo "unixkit $VERSION" ;;
+    *)
+        tool="$subcmd"
+        path=$(find_tool "$tool" 2>/dev/null)
+        if [[ -z "$path" ]]; then
+            echo -e "${RED}unixkit: unknown tool '$tool'${RESET}" >&2
+            echo -e "${DIM}Run 'unixkit list' to see available tools.${RESET}" >&2
+            exit 1
+        fi
+        exec "$path" "$@" ;;
+esac

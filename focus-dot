@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""focus-dot — show a subtle dot near the mouse cursor while typing.
+X11 only (needs python3-xlib or falls back to tkinter polling).
+"""
+import sys, os, time, threading, argparse
+
+def main():
+    p = argparse.ArgumentParser(description="focus-dot — typing focus indicator")
+    p.add_argument("--size",    default=12, type=int,   help="dot radius px (default 12)")
+    p.add_argument("--color",   default="#ff4444",       help="dot colour (default #ff4444)")
+    p.add_argument("--offset",  default=22, type=int,   help="px offset from cursor")
+    p.add_argument("--fade",    default=1.2, type=float,help="seconds before dot hides")
+    p.add_argument("--opacity", default=0.70, type=float)
+    args = p.parse_args()
+
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.title("focus-dot")
+    root.overrideredirect(True)
+    root.attributes("-topmost", True)
+    root.configure(bg="black")
+    try:
+        root.attributes("-transparentcolor", "black")
+    except Exception:
+        pass
+    try: root.attributes("-alpha", args.opacity)
+    except: pass
+
+    d = args.size * 2
+    canvas = tk.Canvas(root, width=d+2, height=d+2, bg="black",
+                       highlightthickness=0)
+    canvas.pack()
+    dot = canvas.create_oval(1, 1, d+1, d+1, fill=args.color, outline="")
+    root.geometry(f"{d+2}x{d+2}+0+0")
+
+    visible = [False]
+    _hide_id = [None]
+
+    def show():
+        if not visible[0]:
+            visible[0] = True
+            try: root.attributes("-alpha", args.opacity)
+            except: pass
+
+    def hide():
+        visible[0] = False
+        try: root.attributes("-alpha", 0.0)
+        except: pass
+
+    def schedule_hide():
+        if _hide_id[0]: root.after_cancel(_hide_id[0])
+        _hide_id[0] = root.after(int(args.fade * 1000), hide)
+
+    hide()  # start hidden
+
+    # ── Follow the cursor ────────────────────────────────────────────────────
+    def follow():
+        try:
+            x = root.winfo_pointerx() + args.offset
+            y = root.winfo_pointery() - args.size
+            root.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
+        root.after(50, follow)
+
+    # ── Key detection ────────────────────────────────────────────────────────
+    import shutil, subprocess, re, select as sel
+
+    def xinput_thread():
+        try:
+            out = subprocess.check_output(["xinput", "list", "--short"], text=True)
+            ids = re.findall(r'id=(\d+)', out)
+            procs = []
+            for did in ids:
+                try:
+                    caps = subprocess.check_output(
+                        ["xinput", "list-props", did], text=True, stderr=subprocess.DEVNULL)
+                    if "keyboard" in caps.lower():
+                        procs.append(subprocess.Popen(
+                            ["xinput", "test", did],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True))
+                except: pass
+            while True:
+                r, _, _ = sel.select([p.stdout for p in procs if p.stdout], [], [], 0.3)
+                for fd in r:
+                    line = fd.readline()
+                    if "key press" in line:
+                        root.after(0, show)
+                        root.after(0, schedule_hide)
+        except Exception:
+            pass
+
+    if shutil.which("xinput") and os.environ.get("DISPLAY"):
+        threading.Thread(target=xinput_thread, daemon=True).start()
+    else:
+        # Fallback: poll with tkinter global bind (only fires if window focused)
+        root.bind_all("<KeyPress>", lambda e: (show(), schedule_hide()))
+        root.attributes("-alpha", 0.0)
+
+    follow()
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()

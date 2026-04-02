@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""oneline-server — serve the current directory over HTTP. Minimal, zero-dep."""
+import http.server, sys, os, socket, argparse, signal, threading, time
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"; GREEN="\033[32m"; CYAN="\033[36m"; RED="\033[31m"
+
+def local_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    """Like SimpleHTTPRequestHandler but with cleaner log output and CORS headers."""
+
+    def end_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
+
+    def log_message(self, fmt, *args):
+        code    = args[1] if len(args) > 1 else "?"
+        path    = args[0].split()[1] if args else "?"
+        method  = args[0].split()[0] if args else "?"
+        col     = GREEN if str(code).startswith("2") else (RED if str(code).startswith(("4","5")) else DIM)
+        ts      = time.strftime("%H:%M:%S")
+        print(f"  {DIM}{ts}{RESET}  {col}{code}{RESET}  {method:4}  {path}")
+
+def main():
+    p = argparse.ArgumentParser(description="oneline-server — zero-config HTTP file server")
+    p.add_argument("port",  nargs="?", type=int, default=8000, help="port (default 8000)")
+    p.add_argument("--dir", "-d",      default=".",            help="directory to serve (default .)")
+    p.add_argument("--bind","-b",      default="",             help="bind address (default 0.0.0.0)")
+    p.add_argument("--no-index",       action="store_true",    help="disable directory listing")
+    args = p.parse_args()
+
+    serve_dir = os.path.abspath(args.dir)
+    if not os.path.isdir(serve_dir):
+        print(f"oneline-server: not a directory: {serve_dir}", file=sys.stderr); sys.exit(1)
+
+    bind  = args.bind or "0.0.0.0"
+    port  = args.port
+    lip   = local_ip()
+
+    # chdir so SimpleHTTPRequestHandler serves the right directory
+    os.chdir(serve_dir)
+
+    if args.no_index:
+        class Handler(QuietHandler):
+            def list_directory(self, _):
+                self.send_error(403, "Directory listing disabled")
+                return None
+    else:
+        Handler = QuietHandler
+
+    httpd = http.server.HTTPServer((bind, port), Handler)
+
+    def handle_signal(sig, frame):
+        print(f"\n{DIM}Shutting down…{RESET}")
+        threading.Thread(target=httpd.shutdown).start()
+
+    signal.signal(signal.SIGINT,  handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    print(f"\n{BOLD}oneline-server{RESET}")
+    print(f"  {DIM}Serving:{RESET}  {serve_dir}")
+    print(f"  {DIM}Local:  {RESET}  {CYAN}http://localhost:{port}/{RESET}")
+    if bind in ("0.0.0.0", ""):
+        print(f"  {DIM}Network:{RESET}  {CYAN}http://{lip}:{port}/{RESET}")
+    print(f"\n  {DIM}Ctrl-C to stop{RESET}\n")
+
+    try:
+        httpd.serve_forever()
+    except Exception:
+        pass
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""colordrop — click anywhere on the screen and get the hex colour at that pixel.
+Wayland: uses grim + python3-pillow (or slurp).
+X11:     uses xdotool + xwd, or imagemagick import, or python-xlib.
+Fallback: tkinter crosshair picker (works everywhere tkinter does).
+"""
+import sys, os, subprocess, tempfile, shutil
+
+def try_wayland_grim():
+    """grim + slurp: capture a 1×1 region interactively."""
+    if not shutil.which("grim") or not shutil.which("slurp"):
+        return None
+    print("colordrop: click a pixel (Wayland/grim mode)…")
+    try:
+        geom = subprocess.check_output(["slurp", "-p"], text=True).strip()
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+            tmp = f.name
+        subprocess.check_call(["grim", "-g", geom, tmp])
+        # Read pixel with python3 stdlib only (no Pillow needed for 1px PNG)
+        color = read_first_pixel_png(tmp)
+        os.unlink(tmp)
+        return color
+    except Exception:
+        return None
+
+def try_x11_xdotool_import():
+    """imagemagick import -window root -crop 1x1+x+y."""
+    if not shutil.which("xdotool") or not shutil.which("import"):
+        return None
+    print("colordrop: click a pixel (X11 mode — right-click to abort)…")
+    try:
+        coords = subprocess.check_output(
+            ["xdotool", "getmouselocation", "--shell"], text=True)
+        x = next(l.split("=")[1] for l in coords.splitlines() if l.startswith("X="))
+        y = next(l.split("=")[1] for l in coords.splitlines() if l.startswith("Y="))
+    except Exception:
+        return None
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+        tmp = f.name
+    try:
+        subprocess.check_call(
+            ["import", "-window", "root", "-crop", f"1x1+{x}+{y}", tmp],
+            stderr=subprocess.DEVNULL)
+        color = read_first_pixel_png(tmp)
+        os.unlink(tmp)
+        return color
+    except Exception:
+        return None
+
+def read_first_pixel_png(path):
+    """Read the colour of the first pixel in a PNG using stdlib only."""
+    import zlib, struct
+    with open(path, "rb") as f:
+        data = f.read()
+    # Parse PNG IHDR
+    w  = struct.unpack(">I", data[16:20])[0]
+    h  = struct.unpack(">I", data[20:24])[0]
+    bd = data[24]       # bit depth
+    ct = data[25]       # colour type (2=RGB, 6=RGBA)
+    # Find IDAT chunks and decompress
+    idat = b""
+    i = 8
+    while i < len(data):
+        length = struct.unpack(">I", data[i:i+4])[0]
+        chunk  = data[i+4:i+8]
+        if chunk == b"IDAT":
+            idat += data[i+8:i+8+length]
+        i += length + 12
+    raw = zlib.decompress(idat)
+    # Scanline: filter byte + pixels
+    stride = 1 + (3 if ct == 2 else 4) * w
+    row    = raw[:stride]
+    r, g, b = row[1], row[2], row[3]
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+def tkinter_picker():
+    """Full-screen tkinter overlay; click to sample the colour underneath."""
+    import tkinter as tk
+    import subprocess
+
+    root = tk.Tk()
+    root.title("colordrop")
+    root.attributes("-fullscreen", True)
+    root.attributes("-alpha", 0.01)   # nearly transparent
+    root.attributes("-topmost", True)
+    root.configure(cursor="crosshair")
+
+    result = [None]
+
+    def on_click(e):
+        root.attributes("-alpha", 0.0)
+        root.update()
+        # Use xwd or screenshot; fallback to asking xdotool
+        x, y = e.x_root, e.y_root
+        result[0] = (x, y)
+        root.destroy()
+
+    root.bind("<Button-1>", on_click)
+    root.bind("<Escape>", lambda e: root.destroy())
+    print("colordrop: click a pixel on screen (Esc to cancel)…")
+    root.mainloop()
+
+    if result[0] is None:
+        print("colordrop: cancelled."); sys.exit(0)
+
+    x, y = result[0]
+    # Try imagemagick
+    if shutil.which("import"):
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+            tmp = f.name
+        try:
+            subprocess.check_call(
+                ["import", "-window", "root", "-crop", f"1x1+{x}+{y}", tmp],
+                stderr=subprocess.DEVNULL)
+            color = read_first_pixel_png(tmp)
+            os.unlink(tmp)
+            return color
+        except Exception:
+            pass
+    # Try scrot
+    if shutil.which("scrot"):
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+            tmp = f.name
+        try:
+            subprocess.check_call(["scrot", "-a", f"{x},{y},1,1", tmp], stderr=subprocess.DEVNULL)
+            color = read_first_pixel_png(tmp)
+            os.unlink(tmp)
+            return color
+        except Exception:
+            pass
+    return f"#{x:04x}{y:04x}??"  # placeholder if all else fails
+
+def main():
+    if "--help" in sys.argv or "-h" in sys.argv:
+        print("colordrop — click a screen pixel, get its hex colour.")
+        print("  No arguments needed. Wayland: needs grim+slurp.")
+        print("  X11: needs imagemagick or scrot.")
+        sys.exit(0)
+
+    color = None
+
+    if os.environ.get("WAYLAND_DISPLAY"):
+        color = try_wayland_grim()
+    if color is None and os.environ.get("DISPLAY"):
+        color = try_x11_xdotool_import()
+    if color is None:
+        color = tkinter_picker()
+
+    if color:
+        print(color)
+        # Also copy to clipboard if possible
+        if shutil.which("wl-copy"):
+            subprocess.run(["wl-copy"], input=color.encode(), check=False)
+            print("(copied to clipboard via wl-copy)")
+        elif shutil.which("xclip"):
+            subprocess.run(["xclip", "-selection", "clipboard"],
+                           input=color.encode(), check=False)
+            print("(copied to clipboard via xclip)")
+
+if __name__ == "__main__":
+    main()

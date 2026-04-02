@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# weatherlite — fetch weather from wttr.in, reduced to one clean line.
+# Deps: curl (almost always available)
+
+usage() {
+    echo "Usage: weatherlite [location]"
+    echo "  weatherlite                 # auto-detect by IP"
+    echo "  weatherlite London"
+    echo "  weatherlite 'New York'"
+    echo "  weatherlite --full          # show 3-day forecast"
+    exit "${1:-0}"
+}
+
+FULL=0
+LOCATION=""
+
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help)  usage 0 ;;
+        --full|-f)  FULL=1 ;;
+        *)          LOCATION="$arg" ;;
+    esac
+done
+
+if ! command -v curl &>/dev/null; then
+    echo "weatherlite: 'curl' is required." >&2; exit 1
+fi
+
+LOC_ENC=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$LOCATION" 2>/dev/null || \
+           printf '%s' "$LOCATION" | sed 's/ /%20/g')
+
+if [[ $FULL -eq 1 ]]; then
+    curl -s --max-time 8 "wttr.in/${LOC_ENC}"
+    exit $?
+fi
+
+# Format 1: single-line output via wttr.in's format=1 or format=4
+line=$(curl -s --max-time 8 "wttr.in/${LOC_ENC}?format=4" 2>/dev/null)
+
+if [[ -z "$line" ]]; then
+    echo "weatherlite: could not reach wttr.in. Check your connection." >&2
+    exit 1
+fi
+
+# wttr.in format=4 gives: "Location: ⛅  +18°C ↗17km/h 57% 1015hPa"
+echo "$line"

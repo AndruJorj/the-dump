@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# dedupe — remove duplicate lines from a file while preserving original order.
+#          Unlike `sort | uniq`, this does NOT sort the output.
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; CYAN="\033[36m"
+
+usage() {
+    cat <<EOF
+dedupe — remove duplicate lines, preserving original order
+
+Usage:
+  dedupe [OPTIONS] [FILE...]
+  cat file.txt | dedupe
+
+Options:
+  -i, --ignore-case     Case-insensitive comparison
+  -e, --skip-empty      Also remove blank/whitespace-only lines
+  -r, --report          Print a summary of how many dupes were removed
+  -c, --count           Prefix each output line with its occurrence count
+      --only-dupes      Print only the lines that WERE duplicated (opposite of default)
+  -h, --help            This help
+
+Examples:
+  dedupe list.txt
+  dedupe -i -e messy.txt
+  cat access.log | dedupe -r
+  dedupe --only-dupes data.txt | wc -l   # count distinct duplicate lines
+EOF
+    exit 0
+}
+
+IGNORE_CASE=0; SKIP_EMPTY=0; REPORT=0; COUNT_MODE=0; ONLY_DUPES=0
+FILES=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -i|--ignore-case) IGNORE_CASE=1; shift ;;
+        -e|--skip-empty)  SKIP_EMPTY=1;  shift ;;
+        -r|--report)      REPORT=1;      shift ;;
+        -c|--count)       COUNT_MODE=1;  shift ;;
+        --only-dupes)     ONLY_DUPES=1;  shift ;;
+        -h|--help)        usage ;;
+        -*)  echo "dedupe: unknown option '$1'. Try --help." >&2; exit 1 ;;
+        *)   FILES+=("$1"); shift ;;
+    esac
+done
+
+# Validate files
+for f in "${FILES[@]}"; do
+    if [[ ! -f "$f" ]]; then
+        echo "dedupe: file not found: $f" >&2; exit 1
+    fi
+done
+
+# Use awk for the heavy lifting — handles arbitrarily large files
+awk_prog='
+BEGIN { seen_count = 0; total = 0; dupes = 0 }
+{
+    total++
+    key = $0
+    if (ignore_case) {
+        key = tolower($0)
+    }
+
+    # Skip blank lines if requested
+    if (skip_empty && $0 ~ /^[[:space:]]*$/) {
+        next
+    }
+
+    count[key]++
+
+    if (count[key] == 1) {
+        # First occurrence — store in order
+        order[++seen_count] = $0
+        keys[seen_count] = key
+    } else {
+        dupes++
+    }
+}
+END {
+    for (i = 1; i <= seen_count; i++) {
+        k = keys[i]
+        v = order[i]
+        c = count[k]
+        is_dup = (c > 1)
+
+        if (only_dupes && !is_dup) continue
+        if (!only_dupes || is_dup) {
+            if (count_mode) {
+                printf "%6d  %s\n", c, v
+            } else {
+                print v
+            }
+        }
+    }
+    if (report) {
+        printf "---\n" > "/dev/stderr"
+        printf "Total lines:    %d\n", total > "/dev/stderr"
+        printf "Unique lines:   %d\n", seen_count > "/dev/stderr"
+        printf "Dupes removed:  %d\n", dupes > "/dev/stderr"
+    }
+}
+'
+
+awk_args=(-v "ignore_case=${IGNORE_CASE}"
+          -v "skip_empty=${SKIP_EMPTY}"
+          -v "report=${REPORT}"
+          -v "count_mode=${COUNT_MODE}"
+          -v "only_dupes=${ONLY_DUPES}")
+
+if [[ ${#FILES[@]} -eq 0 ]]; then
+    awk "${awk_args[@]}" "$awk_prog"
+else
+    cat "${FILES[@]}" | awk "${awk_args[@]}" "$awk_prog"
+fi

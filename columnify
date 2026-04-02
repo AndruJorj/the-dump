@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""columnify — align text into clean columns. Pipe-friendly."""
+import sys, re, argparse, shutil, io
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+
+def parse_row(line, sep, max_cols):
+    if sep:
+        parts = line.rstrip("\n").split(sep)
+    else:
+        parts = re.split(r'\s+', line.strip())
+    if max_cols and len(parts) > max_cols:
+        parts = parts[:max_cols - 1] + [sep.join(parts[max_cols - 1:]) if sep else " ".join(parts[max_cols - 1:])]
+    return parts
+
+def main():
+    p = argparse.ArgumentParser(
+        description="columnify — align text into clean columns",
+        epilog="Examples:\n  ps aux | columnify\n  columnify --sep : /etc/passwd\n  ls -l | columnify --skip 1 --right 5")
+    p.add_argument("files",        nargs="*",       help="files to read (default: stdin)")
+    p.add_argument("--sep","-s",   default=None,    help="input field separator (default: whitespace)")
+    p.add_argument("--out-sep",    default="  ",    help="output column separator (default: 2 spaces)")
+    p.add_argument("--right","-r", default="",      help="comma-separated 1-based column indices to right-align")
+    p.add_argument("--max-cols",   type=int, default=None, help="max columns (last field absorbs remainder)")
+    p.add_argument("--skip",       type=int, default=0,    help="pass first N lines through unchanged")
+    p.add_argument("--no-header",  action="store_true",    help="don't bold the first row")
+    p.add_argument("--truncate",   type=int, default=None, help="max column width (truncate with …)")
+    p.add_argument("--limit",      type=int, default=None, help="only process first N data lines")
+    args = p.parse_args()
+
+    right_cols = set()
+    if args.right:
+        for x in args.right.split(","):
+            try: right_cols.add(int(x.strip()) - 1)
+            except ValueError: pass
+
+    # Read all input
+    lines = []
+    sources = [open(f) for f in args.files] if args.files else [sys.stdin]
+    for src in sources:
+        for line in src:
+            lines.append(line)
+        if args.files: src.close()
+
+    # Pass-through skipped lines
+    pass_through = lines[:args.skip]
+    data_lines   = lines[args.skip:]
+    if args.limit:
+        data_lines = data_lines[:args.limit]
+
+    # Parse into rows
+    rows = [parse_row(l, args.sep, args.max_cols) for l in data_lines if l.strip()]
+
+    if not rows:
+        for l in pass_through: sys.stdout.write(l)
+        return
+
+    # Compute column widths
+    n_cols = max(len(r) for r in rows)
+    widths  = [0] * n_cols
+    for row in rows:
+        for i, cell in enumerate(row):
+            w = min(len(cell), args.truncate) if args.truncate else len(cell)
+            widths[i] = max(widths[i], w)
+
+    # Render
+    for l in pass_through:
+        sys.stdout.write(l)
+
+    for ri, row in enumerate(rows):
+        parts = []
+        for i in range(n_cols):
+            cell = row[i] if i < len(row) else ""
+            if args.truncate and len(cell) > args.truncate:
+                cell = cell[:args.truncate - 1] + "…"
+            w = widths[i]
+            if i in right_cols:
+                formatted = cell.rjust(w)
+            else:
+                formatted = cell.ljust(w) if i < n_cols - 1 else cell
+            if ri == 0 and not args.no_header:
+                formatted = f"{BOLD}{formatted}{RESET}"
+            parts.append(formatted)
+        print(args.out_sep.join(parts).rstrip())
+
+if __name__ == "__main__":
+    main()

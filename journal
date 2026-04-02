@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""journal — dated journal entries with tags, full-text search, and export."""
+import sys, os, json, time, datetime, argparse, re, shutil
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; CYAN="\033[36m"; YELLOW="\033[33m"; RED="\033[31m"
+
+DATA_FILE = os.environ.get("JOURNAL_FILE",
+                           os.path.expanduser("~/.journal.json"))
+
+def load():
+    try:
+        with open(DATA_FILE) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"entries": []}
+    except json.JSONDecodeError:
+        print(f"journal: corrupt data file {DATA_FILE}", file=sys.stderr)
+        return {"entries": []}
+
+def save(data):
+    os.makedirs(os.path.dirname(DATA_FILE) or ".", exist_ok=True)
+    with open(DATA_FILE, "w") as f:
+        json.dump(data, f, indent=2)
+
+def new_entry(text, tags):
+    ts  = time.time()
+    now = datetime.datetime.fromtimestamp(ts)
+    return {
+        "id":        int(ts * 1000),
+        "date":      now.strftime("%Y-%m-%d"),
+        "time":      now.strftime("%H:%M:%S"),
+        "timestamp": ts,
+        "text":      text.strip(),
+        "tags":      [t.lower().strip().lstrip("#") for t in tags if t.strip()],
+    }
+
+def fmt_entry(e, show_id=False):
+    date  = e.get("date","?")
+    ttime = e.get("time","?")
+    tags  = e.get("tags",[])
+    text  = e.get("text","")
+    tag_str = (" " + " ".join(f"{CYAN}#{t}{RESET}" for t in tags)) if tags else ""
+    id_str  = f" {DIM}#{e['id']}{RESET}" if show_id else ""
+    return (f"  {BOLD}{CYAN}{date}{RESET}  {DIM}{ttime}{RESET}"
+            f"{tag_str}{id_str}\n  {text}")
+
+def filter_entries(entries, search=None, tag=None, date=None,
+                   since=None, until=None):
+    out = entries
+    if search:
+        pat = re.compile(search, re.IGNORECASE)
+        out = [e for e in out if pat.search(e.get("text","")) or
+               any(pat.search(t) for t in e.get("tags",[]))]
+    if tag:
+        tag = tag.lower().lstrip("#")
+        out = [e for e in out if tag in e.get("tags",[])]
+    if date:
+        out = [e for e in out if e.get("date","").startswith(date)]
+    if since:
+        out = [e for e in out if e.get("date","") >= since]
+    if until:
+        out = [e for e in out if e.get("date","") <= until]
+    return out
+
+def export_markdown(entries, stream):
+    by_date = {}
+    for e in entries:
+        by_date.setdefault(e["date"],[]).append(e)
+    for date in sorted(by_date):
+        stream.write(f"\n## {date}\n\n")
+        for e in by_date[date]:
+            tags = " ".join(f"#{t}" for t in e.get("tags",[]))
+            stream.write(f"**{e['time']}** {tags}\n\n{e['text']}\n\n---\n\n")
+
+def main():
+    p = argparse.ArgumentParser(
+        description="journal — timestamped entries with tags and search",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples:
+  journal 'Shipped v2.1. Team morale high.' --tags work,release
+  journal                               # show today
+  journal --search 'morale'
+  journal --tag work --since 2025-01-01
+  journal --export markdown > 2025.md
+  journal --last 5
+  journal --stats""")
+    sub = p.add_subparsers(dest="cmd")
+
+    # add (default)
+    add_p = sub.add_parser("add",   help="Add a new entry")
+    add_p.add_argument("text",      nargs="+")
+    add_p.add_argument("--tags","-t", default="", help="comma-separated tags")
+
+    # search
+    sr = sub.add_parser("search", help="Search entries")
+    sr.add_argument("query",        nargs="+")
+    sr.add_argument("--tag","-t",   default=None)
+
+    # list
+    ls = sub.add_parser("list",   help="List entries")
+    ls.add_argument("--tag","-t",   default=None)
+    ls.add_argument("--date","-d",  default=None,  help="YYYY-MM-DD prefix")
+    ls.add_argument("--since",      default=None)
+    ls.add_argument("--until",      default=None)
+    ls.add_argument("--last","-n",  type=int, default=None)
+    ls.add_argument("--ids",        action="store_true")
+
+    # export
+    ex = sub.add_parser("export", help="Export entries")
+    ex.add_argument("--format","-f", default="markdown",
+                    choices=["markdown","json","text"])
+    ex.add_argument("--tag","-t",    default=None)
+    ex.add_argument("--since",       default=None)
+    ex.add_argument("--output","-o", default=None)
+
+    # stats
+    sub.add_parser("stats",   help="Show statistics")
+    sub.add_parser("tags",    help="List all tags with counts")
+
+    # delete
+    dl = sub.add_parser("delete", help="Delete an entry by ID")
+    dl.add_argument("id", type=int)
+
+    args = p.parse_args()
+
+    # No subcommand → show today's entries or add
+    if args.cmd is None:
+        today = datetime.date.today().strftime("%Y-%m-%d")
+        data  = load()
+        today_entries = filter_entries(data["entries"], date=today)
+        if today_entries:
+            print(f"\n{BOLD}Today  {DIM}({today}){RESET}\n")
+            for e in today_entries:
+                print(fmt_entry(e)); print()
+        else:
+            print(f"\n{DIM}No entries today. Use: journal 'your note'{RESET}\n")
+        return
+
+    data = load()
+
+    if args.cmd == "add":
+        text = " ".join(args.text)
+        tags = [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else []
+        e    = new_entry(text, tags)
+        data["entries"].append(e)
+        save(data)
+        tag_str = " " + " ".join(f"#{t}" for t in e["tags"]) if e["tags"] else ""
+        print(f"{GREEN}✔{RESET}  {DIM}{e['date']} {e['time']}{RESET}{tag_str}")
+
+    elif args.cmd == "search":
+        query   = " ".join(args.query)
+        results = filter_entries(data["entries"], search=query, tag=args.tag)
+        print(f"\n{BOLD}Search:{RESET} {CYAN}{query}{RESET}  {DIM}{len(results)} result(s){RESET}\n")
+        for e in results:
+            print(fmt_entry(e, show_id=True)); print()
+
+    elif args.cmd == "list":
+        entries = filter_entries(data["entries"],
+                                 tag=args.tag, date=args.date,
+                                 since=args.since, until=args.until)
+        if args.last:
+            entries = entries[-args.last:]
+        label = (f"tag={args.tag}" if args.tag else
+                 f"date={args.date}" if args.date else
+                 f"last {args.last}" if args.last else "all")
+        print(f"\n{BOLD}Journal{RESET}  {DIM}{label}  {len(entries)} entries{RESET}\n")
+        for e in entries:
+            print(fmt_entry(e, show_id=args.ids)); print()
+
+    elif args.cmd == "export":
+        entries = filter_entries(data["entries"],
+                                 tag=args.tag, since=args.since)
+        out = open(args.output, "w") if args.output else sys.stdout
+        if args.format == "markdown":
+            export_markdown(entries, out)
+        elif args.format == "json":
+            json.dump(entries, out, indent=2)
+        else:  # text
+            for e in entries:
+                out.write(f"[{e['date']} {e['time']}] {e['text']}\n")
+        if args.output:
+            out.close()
+            print(f"{GREEN}✔  Exported {len(entries)} entries to {args.output}{RESET}")
+
+    elif args.cmd == "stats":
+        entries = data["entries"]
+        if not entries:
+            print(f"{DIM}(no entries yet){RESET}"); return
+        total = len(entries)
+        dates = sorted(set(e["date"] for e in entries))
+        all_tags = [t for e in entries for t in e.get("tags",[])]
+        tag_counts = {}
+        for t in all_tags: tag_counts[t] = tag_counts.get(t,0)+1
+        print(f"\n{BOLD}Journal stats{RESET}\n")
+        print(f"  {BOLD}Total entries:{RESET}  {total}")
+        print(f"  {BOLD}Date range:  {RESET}  {dates[0]} → {dates[-1]}")
+        print(f"  {BOLD}Active days: {RESET}  {len(dates)}")
+        print(f"  {BOLD}Total tags:  {RESET}  {len(set(all_tags))}")
+        if tag_counts:
+            top_tags = sorted(tag_counts, key=lambda k: -tag_counts[k])[:5]
+            print(f"  {BOLD}Top tags:    {RESET}  " +
+                  "  ".join(f"{CYAN}#{t}{RESET} {DIM}×{tag_counts[t]}{RESET}"
+                            for t in top_tags))
+        print()
+
+    elif args.cmd == "tags":
+        all_tags = [t for e in data["entries"] for t in e.get("tags",[])]
+        counts   = {}
+        for t in all_tags: counts[t] = counts.get(t,0)+1
+        print(f"\n{BOLD}Tags ({len(counts)}){RESET}\n")
+        for tag, cnt in sorted(counts.items(), key=lambda x: -x[1]):
+            bar = "▪" * min(cnt, 30)
+            print(f"  {CYAN}#{tag:<20}{RESET}  {bar}  {DIM}{cnt}{RESET}")
+        print()
+
+    elif args.cmd == "delete":
+        before = len(data["entries"])
+        data["entries"] = [e for e in data["entries"] if e["id"] != args.id]
+        if len(data["entries"]) < before:
+            save(data)
+            print(f"{GREEN}✔  Deleted entry {args.id}{RESET}")
+        else:
+            print(f"{RED}Entry {args.id} not found.{RESET}"); sys.exit(1)
+
+if __name__ == "__main__":
+    main()

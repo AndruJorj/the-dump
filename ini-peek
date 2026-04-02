@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""ini-peek — read .ini/.cfg/.conf files and show their structure. Zero deps."""
+import sys, os, configparser, argparse
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+CYAN="\033[36m"; GREEN="\033[32m"; YELLOW="\033[33m"
+
+def main():
+    p = argparse.ArgumentParser(
+        description="ini-peek — inspect .ini/.cfg/.conf file structure",
+        epilog="Examples:\n  ini-peek ~/.gitconfig\n  ini-peek /etc/ssh/sshd_config\n  ini-peek --section server php.ini\n  ini-peek setup.cfg --key metadata.name")
+    p.add_argument("file",            help="INI/cfg file to inspect")
+    p.add_argument("--section","-s",  default=None,  help="show only this section")
+    p.add_argument("--key","-k",      default=None,  help="get value at SECTION.KEY (dot-separated)")
+    p.add_argument("--list-sections", action="store_true", help="list section names only")
+    p.add_argument("--no-default",    action="store_true", help="hide [DEFAULT] section")
+    p.add_argument("--json",          action="store_true", help="output as JSON")
+    p.add_argument("--search",        default=None,  help="search for key or value containing string")
+    args = p.parse_args()
+
+    cfg = configparser.RawConfigParser()
+    cfg.optionxform = str  # preserve key case
+
+    try:
+        with open(args.file) as f:
+            content = f.read()
+        # Inject a default section header if the file doesn't start with one
+        if not content.lstrip().startswith("["):
+            content = "[__root__]\n" + content
+        cfg.read_string(content)
+    except FileNotFoundError:
+        print(f"ini-peek: not found: {args.file}", file=sys.stderr); sys.exit(1)
+    except configparser.Error as e:
+        print(f"ini-peek: parse error: {e}", file=sys.stderr); sys.exit(1)
+
+    # Build a clean dict
+    data = {}
+    for section in cfg.sections():
+        if section == "__root__":
+            section_label = "(root)"
+        else:
+            section_label = section
+        data[section_label] = dict(cfg.items(section))
+
+    if args.no_default and "DEFAULT" in data:
+        del data["DEFAULT"]
+
+    # --key SECTION.KEY
+    if args.key:
+        parts = args.key.split(".", 1)
+        if len(parts) != 2:
+            print(f"ini-peek: --key requires SECTION.KEY format", file=sys.stderr); sys.exit(1)
+        sec, key = parts
+        if sec not in data:
+            print(f"ini-peek: section '{sec}' not found", file=sys.stderr); sys.exit(1)
+        if key not in data[sec]:
+            print(f"ini-peek: key '{key}' not in [{sec}]", file=sys.stderr); sys.exit(1)
+        print(data[sec][key]); return
+
+    if args.json:
+        import json
+        target = data[args.section] if args.section else data
+        print(json.dumps(target, indent=2)); return
+
+    if args.list_sections:
+        for s in data: print(s); return
+
+    size_str = f"{os.path.getsize(args.file)} bytes"
+    print(f"\n{BOLD}ini-peek{RESET}  {DIM}{args.file}{RESET}  "
+          f"({len(data)} section(s), {size_str})\n")
+
+    sections = [args.section] if args.section else list(data.keys())
+
+    for section in sections:
+        if section not in data:
+            print(f"{YELLOW}ini-peek: section '{section}' not found{RESET}", file=sys.stderr)
+            continue
+        keys = data[section]
+        print(f"  {CYAN}{BOLD}[{section}]{RESET}  {DIM}{len(keys)} key(s){RESET}")
+
+        search = args.search.lower() if args.search else None
+        for k, v in keys.items():
+            if search and search not in k.lower() and search not in v.lower():
+                continue
+            v_disp = v.replace("\n", "\\n")
+            if len(v_disp) > 80: v_disp = v_disp[:79] + "…"
+            print(f"    {BOLD}{k}{RESET} = {GREEN}{v_disp}{RESET}")
+        print()
+
+if __name__ == "__main__":
+    main()

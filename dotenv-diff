@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""dotenv-diff — compare two .env files: missing, extra, and changed keys."""
+import sys, os, re, argparse
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; YELLOW="\033[33m"; CYAN="\033[36m"
+
+def parse_env(path):
+    """Parse a .env file into {key: value}. Handles quotes, comments, blank lines."""
+    result = {}
+    try:
+        src = sys.stdin if path == "-" else open(path, errors="replace")
+        for line in src:
+            line = line.strip()
+            if not line or line.startswith("#"): continue
+            # strip optional leading 'export '
+            line = re.sub(r'^export\s+', '', line)
+            if "=" not in line: continue
+            key, _, val = line.partition("=")
+            key = key.strip()
+            val = val.strip()
+            # Strip surrounding quotes
+            if (val.startswith('"') and val.endswith('"')) or \
+               (val.startswith("'") and val.endswith("'")):
+                val = val[1:-1]
+            if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', key): continue
+            result[key] = val
+        if path != "-": src.close()
+    except FileNotFoundError:
+        print(f"dotenv-diff: file not found: {path}", file=sys.stderr); sys.exit(1)
+    return result
+
+def mask(val, show=False):
+    if show or len(val) == 0: return val
+    # Show first/last 2 chars for non-empty values
+    if len(val) <= 4: return "****"
+    return val[:2] + "*" * (len(val)-4) + val[-2:]
+
+def main():
+    p = argparse.ArgumentParser(
+        description="dotenv-diff — compare two .env files",
+        epilog="Examples:\n  dotenv-diff .env .env.production\n  dotenv-diff --missing-only .env.example .env\n  dotenv-diff --json a.env b.env | python3 -m json.tool")
+    p.add_argument("file_a",          help="base .env file (or - for stdin)")
+    p.add_argument("file_b",          help=".env file to compare against")
+    p.add_argument("--missing-only","-m", action="store_true",
+                   help="only show keys missing from file_b")
+    p.add_argument("--extra-only","-e",   action="store_true",
+                   help="only show keys in file_b but not file_a")
+    p.add_argument("--changed-only","-c", action="store_true",
+                   help="only show keys present in both but with different values")
+    p.add_argument("--show-values","-s",  action="store_true",
+                   help="show actual values (default: masked)")
+    p.add_argument("--json",              action="store_true")
+    p.add_argument("--exit-code","-x",    action="store_true",
+                   help="exit 1 if any differences found")
+    args = p.parse_args()
+
+    env_a = parse_env(args.file_a)
+    env_b = parse_env(args.file_b)
+
+    keys_a = set(env_a); keys_b = set(env_b)
+    missing  = sorted(keys_a - keys_b)       # in A, not in B
+    extra    = sorted(keys_b - keys_a)       # in B, not in A
+    common   = sorted(keys_a & keys_b)
+    changed  = [(k, env_a[k], env_b[k]) for k in common if env_a[k] != env_b[k]]
+    same     = [k for k in common if env_a[k] == env_b[k]]
+
+    if args.json:
+        import json
+        print(json.dumps({
+            "base":    args.file_a,
+            "compare": args.file_b,
+            "missing": missing,
+            "extra":   extra,
+            "changed": [{"key":k, "base": mask(va, args.show_values),
+                         "compare": mask(vb, args.show_values)}
+                        for k,va,vb in changed],
+            "same_count": len(same),
+        }, indent=2)); return
+
+    any_diff = missing or extra or changed
+    label_a  = os.path.basename(args.file_a)
+    label_b  = os.path.basename(args.file_b)
+
+    print(f"\n{BOLD}dotenv-diff{RESET}  {DIM}{label_a}  →  {label_b}{RESET}\n")
+
+    show_missing = not (args.extra_only or args.changed_only)
+    show_extra   = not (args.missing_only or args.changed_only)
+    show_changed = not (args.missing_only or args.extra_only)
+
+    if show_missing and missing:
+        print(f"{RED}{BOLD}─── missing from {label_b} ({len(missing)}){RESET}")
+        for k in missing:
+            val = mask(env_a[k], args.show_values)
+            print(f"  {RED}−{RESET} {BOLD}{k}{RESET}={DIM}{val}{RESET}")
+        print()
+
+    if show_extra and extra:
+        print(f"{GREEN}{BOLD}─── only in {label_b} ({len(extra)}){RESET}")
+        for k in extra:
+            val = mask(env_b[k], args.show_values)
+            print(f"  {GREEN}+{RESET} {BOLD}{k}{RESET}={DIM}{val}{RESET}")
+        print()
+
+    if show_changed and changed:
+        print(f"{YELLOW}{BOLD}─── changed ({len(changed)}){RESET}")
+        for k, va, vb in changed:
+            print(f"  {YELLOW}~{RESET} {BOLD}{k}{RESET}")
+            print(f"    {DIM}{label_a}: {mask(va, args.show_values)}{RESET}")
+            print(f"    {DIM}{label_b}: {mask(vb, args.show_values)}{RESET}")
+        print()
+
+    if not any_diff:
+        print(f"{GREEN}✔  Files are identical ({len(same)} key(s)).{RESET}\n")
+    else:
+        print(f"{DIM}same: {len(same)}  missing: {len(missing)}  "
+              f"extra: {len(extra)}  changed: {len(changed)}{RESET}\n")
+
+    if args.exit_code and any_diff:
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()

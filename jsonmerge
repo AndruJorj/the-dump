@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""jsonmerge — deep-merge two or more JSON files. Later files win on conflicts."""
+import sys, json, argparse
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"
+
+def deep_merge(base, override, array_mode="replace", path=""):
+    """Recursively merge override into base."""
+    if isinstance(base, dict) and isinstance(override, dict):
+        result = dict(base)
+        for k, v in override.items():
+            if k in result:
+                result[k] = deep_merge(result[k], v, array_mode, f"{path}.{k}")
+            else:
+                result[k] = v
+        return result
+    elif isinstance(base, list) and isinstance(override, list):
+        if array_mode == "append":
+            return base + override
+        elif array_mode == "prepend":
+            return override + base
+        elif array_mode == "union":
+            seen = []
+            for item in base + override:
+                if item not in seen:
+                    seen.append(item)
+            return seen
+        else:  # replace (default)
+            return override
+    else:
+        return override
+
+def load(path_or_stdin):
+    try:
+        src = sys.stdin if path_or_stdin == "-" else open(path_or_stdin)
+        data = json.load(src)
+        if path_or_stdin != "-": src.close()
+        return data
+    except FileNotFoundError:
+        print(f"jsonmerge: file not found: {path_or_stdin}", file=sys.stderr); sys.exit(1)
+    except json.JSONDecodeError as e:
+        print(f"jsonmerge: invalid JSON in {path_or_stdin}: {e}", file=sys.stderr); sys.exit(1)
+
+def main():
+    p = argparse.ArgumentParser(
+        description="jsonmerge — deep-merge JSON files (later files win)",
+        epilog="Examples:\n  jsonmerge base.json overrides.json\n  jsonmerge --array-mode=append a.json b.json\n  cat extra.json | jsonmerge config.json -")
+    p.add_argument("files",            nargs="+",     help="JSON files to merge left-to-right (use - for stdin)")
+    p.add_argument("--array-mode","-a",default="replace",
+                   choices=["replace","append","prepend","union"],
+                   help="how to merge arrays: replace(default)/append/prepend/union")
+    p.add_argument("--indent","-i",    type=int, default=2)
+    p.add_argument("--compact",        action="store_true", help="output on one line")
+    p.add_argument("--diff",           action="store_true", help="show keys that changed (to stderr)")
+    p.add_argument("--key","-k",       default=None,  help="merge only under this top-level key")
+    args = p.parse_args()
+
+    if len(args.files) < 2:
+        print("jsonmerge: need at least 2 files.", file=sys.stderr); sys.exit(1)
+
+    result = load(args.files[0])
+    for path in args.files[1:]:
+        incoming = load(path)
+        if args.key:
+            if not isinstance(result, dict):
+                print("jsonmerge: --key requires top-level objects", file=sys.stderr); sys.exit(1)
+            sub = result.get(args.key, {})
+            result[args.key] = deep_merge(sub, incoming.get(args.key, incoming), args.array_mode)
+        else:
+            result = deep_merge(result, incoming, args.array_mode)
+
+    indent = None if args.compact else args.indent
+    print(json.dumps(result, indent=indent, ensure_ascii=False))
+
+if __name__ == "__main__":
+    main()

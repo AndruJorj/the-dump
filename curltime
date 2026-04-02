@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""curltime — HTTP request with DNS/connect/TLS/TTFB timing breakdown. Zero deps."""
+import urllib.request, urllib.parse, urllib.error
+import sys, time, ssl, socket, argparse, json
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"; CYAN="\033[36m"
+
+def bar(ms, max_ms, width=20):
+    if max_ms == 0: return "░" * width
+    filled = min(int(width * ms / max_ms), width)
+    return "█" * filled + "░" * (width - filled)
+
+def colour_ms(ms):
+    if ms < 50:   return GREEN
+    if ms < 200:  return YELLOW
+    return RED
+
+def resolve_host(host):
+    """Return (ip, dns_ms)."""
+    t0 = time.monotonic()
+    try:
+        ip = socket.gethostbyname(host)
+        return ip, (time.monotonic() - t0) * 1000
+    except socket.gaierror as e:
+        raise RuntimeError(f"DNS resolution failed: {e}")
+
+def timed_request(url, method="GET", headers=None, body=None, timeout=15,
+                  verify=True, repeat=1):
+    """Perform a request and return detailed timing metrics."""
+    parsed = urllib.parse.urlparse(url)
+    host   = parsed.hostname
+    port   = parsed.port or (443 if parsed.scheme == "https" else 80)
+    is_tls = parsed.scheme == "https"
+
+    results = []
+    for _ in range(repeat):
+        metrics = {}
+
+        # DNS
+        t0 = time.monotonic()
+        try:
+            ip = socket.gethostbyname(host)
+        except socket.gaierror as e:
+            raise RuntimeError(f"DNS: {e}")
+        metrics["dns_ms"] = (time.monotonic() - t0) * 1000
+        metrics["ip"]     = ip
+
+        # TCP connect
+        t1 = time.monotonic()
+        sock = socket.create_connection((ip, port), timeout=timeout)
+        metrics["tcp_ms"] = (time.monotonic() - t1) * 1000
+
+        # TLS handshake
+        if is_tls:
+            ctx = ssl.create_default_context()
+            if not verify:
+                ctx.check_hostname = False
+                ctx.verify_mode    = ssl.CERT_NONE
+            t2 = time.monotonic()
+            sock = ctx.wrap_socket(sock, server_hostname=host)
+            metrics["tls_ms"]     = (time.monotonic() - t2) * 1000
+            metrics["tls_proto"]  = sock.version()
+            metrics["tls_cipher"] = sock.cipher()[0]
+        else:
+            metrics["tls_ms"] = 0.0
+
+        # Send request
+        h_dict = {"Host": host, "User-Agent": "curltime/1.0 (unixkit)",
+                  "Accept": "*/*", "Connection": "close"}
+        if headers: h_dict.update(headers)
+        path = parsed.path or "/"
+        if parsed.query: path += "?" + parsed.query
+        request_line = f"{method} {path} HTTP/1.1\r\n"
+        header_lines = "".join(f"{k}: {v}\r\n" for k, v in h_dict.items())
+        raw_req = (request_line + header_lines + "\r\n").encode()
+        if body:
+            raw_req += body if isinstance(body, bytes) else body.encode()
+
+        t3 = time.monotonic()
+        sock.sendall(raw_req)
+
+        # Read status line (TTFB)
+        buf = b""
+        while b"\r\n" not in buf:
+            chunk = sock.recv(1)
+            if not chunk: break
+            buf += chunk
+        metrics["ttfb_ms"] = (time.monotonic() - t3) * 1000
+
+        # Read rest of response
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk: break
+            buf += chunk
+        sock.close()
+        metrics["total_ms"] = (time.monotonic() - t3) * 1000 + \
+                               metrics["dns_ms"] + metrics["tcp_ms"] + metrics["tls_ms"]
+
+        # Parse status line
+        status_line = buf.split(b"\r\n")[0].decode(errors="replace")
+        parts = status_line.split(" ", 2)
+        metrics["status"] = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+        metrics["reason"] = parts[2] if len(parts) > 2 else ""
+        metrics["bytes"]  = len(buf)
+
+        results.append(metrics)
+
+    return results
+
+def main():
+    p = argparse.ArgumentParser(
+        description="curltime — HTTP request with full timing breakdown",
+        epilog="Examples:\n  curltime https://api.example.com\n  curltime --repeat 5 https://example.com\n  curltime --json https://slow.io | python3 -m json.tool")
+    p.add_argument("url",              help="URL to request")
+    p.add_argument("--method","-X",    default="GET")
+    p.add_argument("--header","-H",    action="append", default=[])
+    p.add_argument("--data","-d",      default=None)
+    p.add_argument("--repeat","-n",    type=int, default=1, help="repeat N times and average")
+    p.add_argument("--timeout","-t",   type=float, default=15.0)
+    p.add_argument("--no-verify",      action="store_true")
+    p.add_argument("--json",           action="store_true")
+    args = p.parse_args()
+
+    headers = {}
+    for h in args.header:
+        k, _, v = h.partition(":"); headers[k.strip()] = v.strip()
+    body = args.data.encode() if args.data else None
+    if body: headers.setdefault("Content-Length", str(len(body)))
+
+    try:
+        results = timed_request(args.url, args.method, headers, body,
+                                args.timeout, not args.no_verify, args.repeat)
+    except RuntimeError as e:
+        print(f"{RED}✘  {e}{RESET}"); sys.exit(1)
+
+    if args.json:
+        # Average across repeats
+        keys = ["dns_ms","tcp_ms","tls_ms","ttfb_ms","total_ms","bytes","status"]
+        avg  = {k: sum(r[k] for r in results)/len(results) for k in keys}
+        avg["url"] = args.url; avg["method"] = args.method
+        avg["ip"]  = results[0].get("ip",""); avg["runs"] = len(results)
+        avg.update({k: results[0].get(k,"") for k in ["tls_proto","tls_cipher","reason"]})
+        print(json.dumps(avg, indent=2)); return
+
+    # Pretty display (last run + averages if repeated)
+    r = results[-1]
+    status_col = GREEN if r["status"] < 300 else (YELLOW if r["status"] < 400 else RED)
+
+    print(f"\n{BOLD}curltime{RESET}  {CYAN}{args.url}{RESET}")
+    print(f"         {status_col}{BOLD}{r['status']} {r['reason']}{RESET}  "
+          f"{DIM}{r['ip']}  {r['bytes']:,} bytes{RESET}\n")
+
+    stages = [
+        ("DNS lookup",    r["dns_ms"],  "resolve hostname"),
+        ("TCP connect",   r["tcp_ms"],  "open socket"),
+        ("TLS handshake", r["tls_ms"],  r.get("tls_cipher","") if r["tls_ms"] else "HTTP (no TLS)"),
+        ("Time to first byte", r["ttfb_ms"], "server processing"),
+    ]
+
+    max_ms = max(ms for _, ms, _ in stages if ms > 0) or 1
+
+    cumulative = 0
+    for label, ms, note in stages:
+        if ms == 0 and label == "TLS handshake": continue
+        cumulative += ms
+        col = colour_ms(ms)
+        b   = bar(ms, max_ms)
+        print(f"  {BOLD}{label:<22}{RESET} {col}{ms:7.1f} ms{RESET}  "
+              f"{DIM}{b}  {note}{RESET}")
+
+    print(f"  {'─'*55}")
+    total_col = colour_ms(r["total_ms"])
+    print(f"  {BOLD}{'Total':22}{RESET} {total_col}{r['total_ms']:7.1f} ms{RESET}")
+
+    if r.get("tls_proto"):
+        print(f"\n  {DIM}TLS: {r['tls_proto']}  cipher: {r.get('tls_cipher','?')}{RESET}")
+
+    if len(results) > 1:
+        def avg(key): return sum(x[key] for x in results) / len(results)
+        print(f"\n  {DIM}avg over {len(results)} runs:  "
+              f"dns={avg('dns_ms'):.1f}ms  tcp={avg('tcp_ms'):.1f}ms  "
+              f"ttfb={avg('ttfb_ms'):.1f}ms  total={avg('total_ms'):.1f}ms{RESET}")
+    print()
+
+if __name__ == "__main__":
+    main()

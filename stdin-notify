@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# stdin-notify — run a command, then send a desktop notification when it finishes.
+# Usage:  stdin-notify [options] COMMAND [ARGS...]
+#         long-build.sh | stdin-notify   (pipe mode)
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; YELLOW="\033[33m"
+
+TITLE="stdin-notify"
+PASS_MSG=""; FAIL_MSG=""
+QUIET=0; BELL=1; SAY=""
+
+usage() {
+    cat <<EOF
+stdin-notify — notify when a command finishes
+
+Usage:
+  stdin-notify COMMAND [ARGS...]
+  LONG_CMD | stdin-notify          Pipe mode (reads stdin through, notifies at EOF)
+
+Options:
+  --title TEXT       Notification title (default: "stdin-notify")
+  --pass  TEXT       Message on success  (default: "✔ COMMAND succeeded")
+  --fail  TEXT       Message on failure  (default: "✘ COMMAND failed (exit N)")
+  --quiet            Don't echo command output
+  --no-bell          Don't ring terminal bell on completion
+  --say TEXT         Speak a message via espeak/festival (optional)
+  -h, --help         This help
+
+Desktop notification uses: notify-send, kdialog, or zenity (whichever is found).
+
+Examples:
+  stdin-notify make all
+  stdin-notify --title "Backup" rsync -av /home /mnt/backup
+  sleep 60 | stdin-notify
+EOF
+    exit 0
+}
+
+notify_desktop() {
+    local title="$1" body="$2" urgency="${3:-normal}"
+    if command -v notify-send &>/dev/null; then
+        notify-send --urgency="$urgency" "$title" "$body" 2>/dev/null
+    elif command -v kdialog &>/dev/null; then
+        kdialog --title "$title" --passivepopup "$body" 5 2>/dev/null &
+    elif command -v zenity &>/dev/null; then
+        zenity --notification --title="$title" --text="$body" 2>/dev/null &
+    fi
+}
+
+bell_ring() {
+    [[ $BELL -eq 1 ]] && printf '\a'
+}
+
+# ── Parse args ─────────────────────────────────────────────────────────────
+
+POSITIONAL=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --title) TITLE="$2";     shift 2 ;;
+        --pass)  PASS_MSG="$2";  shift 2 ;;
+        --fail)  FAIL_MSG="$2";  shift 2 ;;
+        --quiet) QUIET=1;        shift   ;;
+        --no-bell) BELL=0;       shift   ;;
+        --say)   SAY="$2";       shift 2 ;;
+        -h|--help) usage ;;
+        --) shift; POSITIONAL+=("$@"); break ;;
+        *)  POSITIONAL+=("$1"); shift ;;
+    esac
+done
+
+t_start=$(date +%s)
+
+# ── Pipe mode (no command given) ───────────────────────────────────────────
+if [[ ${#POSITIONAL[@]} -eq 0 ]]; then
+    echo -e "${DIM}stdin-notify: reading stdin… Ctrl-C to abort.${RESET}" >&2
+    if [[ $QUIET -eq 0 ]]; then
+        cat
+    else
+        cat > /dev/null
+    fi
+    elapsed=$(( $(date +%s) - t_start ))
+    msg="${PASS_MSG:-Piped input complete (${elapsed}s)}"
+    echo -e "${GREEN}${BOLD}✔  ${msg}${RESET}" >&2
+    bell_ring
+    notify_desktop "$TITLE" "$msg" "normal"
+    [[ -n "$SAY" ]] && (espeak "$SAY" 2>/dev/null || festival --tts <<< "$SAY" 2>/dev/null) &
+    exit 0
+fi
+
+# ── Command mode ───────────────────────────────────────────────────────────
+CMD=("${POSITIONAL[@]}")
+CMD_STR="${CMD[*]}"
+
+echo -e "${DIM}stdin-notify: running: ${CMD_STR}${RESET}" >&2
+echo -e "${DIM}             (notification will appear when done)${RESET}" >&2
+echo "" >&2
+
+if [[ $QUIET -eq 1 ]]; then
+    "${CMD[@]}" > /dev/null 2>&1
+else
+    "${CMD[@]}"
+fi
+rc=$?
+elapsed=$(( $(date +%s) - t_start ))
+
+if [[ $rc -eq 0 ]]; then
+    msg="${PASS_MSG:-✔ ${CMD_STR} succeeded (${elapsed}s)}"
+    echo -e "\n${GREEN}${BOLD}✔  Done in ${elapsed}s${RESET}" >&2
+    bell_ring
+    notify_desktop "$TITLE" "$msg" "normal"
+else
+    msg="${FAIL_MSG:-✘ ${CMD_STR} failed — exit ${rc} (${elapsed}s)}"
+    echo -e "\n${RED}${BOLD}✘  Failed (exit ${rc}) in ${elapsed}s${RESET}" >&2
+    bell_ring; bell_ring
+    notify_desktop "$TITLE" "$msg" "critical"
+fi
+
+[[ -n "$SAY" ]] && (espeak "$SAY" 2>/dev/null || festival --tts <<< "$SAY" 2>/dev/null) &
+exit $rc

@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""httptest — a friendly, coloured HTTP request tester. Zero external deps."""
+import urllib.request, urllib.parse, urllib.error
+import sys, os, json, time, argparse, ssl, gzip, shutil
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"; ITALIC="\033[3m"
+GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"
+CYAN="\033[36m"; BLUE="\033[34m"; MAGENTA="\033[35m"
+
+STATUS_COLOUR = {
+    1: CYAN, 2: GREEN, 3: YELLOW, 4: RED, 5: "\033[1;31m"
+}
+
+def status_col(code):
+    return STATUS_COLOUR.get(code // 100, RESET)
+
+def fmt_size(n):
+    for unit in ("B","KB","MB","GB"):
+        if n < 1024: return f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+def pretty_json(text, indent=2):
+    try:
+        obj  = json.loads(text)
+        raw  = json.dumps(obj, indent=indent, ensure_ascii=False)
+        # Colour keys and values
+        lines = []
+        for line in raw.splitlines():
+            if '":' in line:
+                key, _, rest = line.partition('":')
+                line = f'{CYAN}{key}"{RESET}:{rest}'
+            elif line.strip().startswith('"'):
+                line = f'{GREEN}{line}{RESET}'
+            elif any(line.strip().startswith(x) for x in ('true','false','null')):
+                line = f'{MAGENTA}{line}{RESET}'
+            elif line.strip().lstrip('-').isdigit() or line.strip().replace('.','',1).lstrip('-').isdigit():
+                line = f'{YELLOW}{line}{RESET}'
+            lines.append(line)
+        return "\n".join(lines)
+    except json.JSONDecodeError:
+        return text
+
+def main():
+    p = argparse.ArgumentParser(
+        description="httptest — friendly HTTP request tester",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples:
+  httptest GET https://httpbin.org/get
+  httptest POST https://httpbin.org/post --json '{"key":"val"}'
+  httptest PUT https://api.example.com/item/1 --body @data.json --header 'Authorization: Bearer TOKEN'
+  httptest --head https://example.com
+  httptest DELETE https://api.example.com/item/1
+""")
+    p.add_argument("method",  nargs="?", default="GET",
+                   help="HTTP method (default GET). Can also be just the URL.")
+    p.add_argument("url",     nargs="?", default=None, help="URL to request")
+    p.add_argument("--json","-j",  default=None,  help="JSON body (string or @file)")
+    p.add_argument("--body","-b",  default=None,  help="raw body string or @filepath")
+    p.add_argument("--form","-f",  default=None,  nargs="+",
+                   help="form fields: key=value (application/x-www-form-urlencoded)")
+    p.add_argument("--header","-H", action="append", default=[],
+                   help="extra header 'Name: Value' (repeatable)")
+    p.add_argument("--timeout","-t", type=float, default=15.0)
+    p.add_argument("--head",       action="store_true", help="HEAD request only")
+    p.add_argument("--no-verify",  action="store_true", help="skip TLS verification")
+    p.add_argument("--follow",     action="store_true", default=True,
+                   help="follow redirects (default: yes)")
+    p.add_argument("--no-follow",  dest="follow", action="store_false")
+    p.add_argument("--output","-o",default=None,  help="save body to file")
+    p.add_argument("--quiet","-q", action="store_true")
+    p.add_argument("--raw",        action="store_true", help="print raw body without formatting")
+    p.add_argument("--max-body",   type=int, default=100_000,
+                   help="max response body bytes to display (default 100000)")
+    args = p.parse_args()
+
+    # If method looks like a URL, treat it as such
+    url    = args.url
+    method = args.method.upper()
+    if args.url is None:
+        if args.method.startswith("http"):
+            url    = args.method
+            method = "GET"
+        else:
+            print("httptest: URL required. Try --help."); sys.exit(1)
+
+    if args.head: method = "HEAD"
+
+    # Body
+    body    = None
+    headers = {}
+
+    if args.json:
+        raw = args.json
+        if raw.startswith("@"):
+            raw = open(raw[1:]).read()
+        body = raw.encode()
+        headers["Content-Type"] = "application/json"
+    elif args.body:
+        raw = args.body
+        if raw.startswith("@"):
+            raw = open(raw[1:]).read()
+        body = raw.encode()
+        headers["Content-Type"] = "text/plain"
+    elif args.form:
+        fields = {}
+        for kv in args.form:
+            k, _, v = kv.partition("=")
+            fields[k] = v
+        body = urllib.parse.urlencode(fields).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+
+    # Extra headers
+    for h in args.header:
+        name, _, val = h.partition(":")
+        headers[name.strip()] = val.strip()
+
+    headers.setdefault("User-Agent", "httptest/1.0 (unixkit)")
+    headers.setdefault("Accept",     "*/*")
+
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+
+    ctx = ssl.create_default_context()
+    if args.no_verify:
+        ctx.check_hostname = False
+        ctx.verify_mode    = ssl.CERT_NONE
+
+    if not args.quiet:
+        print(f"\n{BOLD}httptest{RESET}  {CYAN}{method}{RESET}  {url}\n")
+
+    t0 = time.monotonic()
+    try:
+        if args.follow:
+            resp = urllib.request.urlopen(req, timeout=args.timeout, context=ctx)
+        else:
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+            opener.addheader = []
+            resp = opener.open(req, timeout=args.timeout)
+        elapsed = (time.monotonic() - t0) * 1000
+        code    = resp.status
+        reason  = resp.reason
+        resp_headers = dict(resp.headers)
+        raw_body = b"" if method == "HEAD" else resp.read()
+    except urllib.error.HTTPError as e:
+        elapsed = (time.monotonic() - t0) * 1000
+        code    = e.code
+        reason  = e.reason
+        resp_headers = dict(e.headers) if e.headers else {}
+        raw_body = e.read() if method != "HEAD" else b""
+    except urllib.error.URLError as e:
+        print(f"{RED}✘  Connection error: {e.reason}{RESET}"); sys.exit(1)
+    except Exception as e:
+        print(f"{RED}✘  {e}{RESET}"); sys.exit(1)
+
+    col = status_col(code)
+
+    # Status line
+    if not args.quiet:
+        print(f"  {col}{BOLD}{code} {reason}{RESET}  "
+              f"{DIM}{elapsed:.0f} ms  {fmt_size(len(raw_body))}{RESET}")
+
+    # Headers
+    if not args.quiet:
+        print(f"\n{DIM}  Response headers:{RESET}")
+        interesting = ["content-type","content-length","location","server",
+                       "x-request-id","cf-ray","x-cache","set-cookie",
+                       "last-modified","etag","cache-control"]
+        for k, v in resp_headers.items():
+            kl = k.lower()
+            if kl in interesting:
+                print(f"  {BOLD}{k}:{RESET} {v}")
+
+    # Body
+    if method != "HEAD" and raw_body and not args.quiet:
+        # Decompress gzip
+        ct = resp_headers.get("Content-Type", resp_headers.get("content-type",""))
+        if resp_headers.get("Content-Encoding","").lower() == "gzip" or \
+           resp_headers.get("content-encoding","").lower() == "gzip":
+            try: raw_body = gzip.decompress(raw_body)
+            except Exception: pass
+
+        body_str = raw_body[:args.max_body].decode("utf-8", errors="replace")
+        print(f"\n{DIM}  Body:{RESET}")
+
+        if not args.raw and "json" in ct.lower():
+            print(pretty_json(body_str))
+        else:
+            cols = shutil.get_terminal_size().columns
+            for line in body_str.splitlines()[:200]:
+                print(line[:cols])
+
+        if len(raw_body) > args.max_body:
+            print(f"\n{DIM}  … body truncated at {fmt_size(args.max_body)} "
+                  f"(use --max-body to increase){RESET}")
+
+    if args.output:
+        with open(args.output, "wb") as f:
+            f.write(raw_body)
+        print(f"\n{GREEN}✔  Body saved to {args.output}{RESET}")
+
+    print()
+    sys.exit(0 if code < 400 else 1)
+
+if __name__ == "__main__":
+    main()

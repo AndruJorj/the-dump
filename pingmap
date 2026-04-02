@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""pingmap — ping multiple hosts concurrently and display a live status board."""
+import sys, os, subprocess, threading, time, socket, argparse, shutil, signal
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; YELLOW="\033[33m"; CYAN="\033[36m"
+HIDE="\033[?25l"; SHOW="\033[?25h"
+UP = lambda n: f"\033[{n}A"
+
+def ping_once(host, timeout=2):
+    """Return (success, ms) for a single ping."""
+    t0 = time.monotonic()
+    try:
+        r = subprocess.run(
+            ["ping", "-c", "1", "-W", str(timeout), host],
+            capture_output=True, timeout=timeout + 1
+        )
+        ms = (time.monotonic() - t0) * 1000
+        return r.returncode == 0, ms
+    except Exception:
+        return False, (time.monotonic() - t0) * 1000
+
+def resolve(host):
+    try:
+        return socket.gethostbyname(host)
+    except Exception:
+        return None
+
+class HostState:
+    def __init__(self, host, port=None):
+        self.host    = host
+        self.port    = port
+        self.ip      = None
+        self.up      = None        # True/False/None
+        self.last_ms = None
+        self.history = []          # last 10 results
+        self.checks  = 0
+        self.up_count= 0
+        self.lock    = threading.Lock()
+
+    def update(self, success, ms):
+        with self.lock:
+            self.up      = success
+            self.last_ms = ms
+            self.checks += 1
+            if success: self.up_count += 1
+            self.history = (self.history + [success])[-10:]
+
+    @property
+    def uptime_pct(self):
+        return self.up_count / self.checks * 100 if self.checks else 0
+
+def sparkline(history):
+    chars = "▁▄█"
+    return "".join(chars[2] if h else chars[0] for h in history)
+
+def ms_colour(ms):
+    if ms is None: return DIM
+    if ms < 50:    return GREEN
+    if ms < 200:   return YELLOW
+    return RED
+
+def render(states, interval, cols):
+    lines = []
+    now = time.strftime("%H:%M:%S")
+    lines.append(f"{BOLD}pingmap{RESET}  {DIM}{len(states)} host(s)  "
+                 f"interval={interval}s  {now}{RESET}")
+    lines.append(f"  {BOLD}{'STATUS':<8}{'HOST':<24}{'IP':<16}{'RTT':>8}  "
+                 f"{'UPTIME':>7}  HISTORY{RESET}")
+    lines.append(f"  {DIM}{'─'*max(cols-6,40)}{RESET}")
+
+    for s in states:
+        if s.up is None:
+            status = f"{DIM}WAIT…{RESET}"
+            col    = DIM
+        elif s.up:
+            status = f"{GREEN}UP   {RESET}"
+            col    = GREEN
+        else:
+            status = f"{RED}DOWN {RESET}"
+            col    = RED
+
+        ip_str  = (s.ip or "?")[:15]
+        ms_str  = f"{s.last_ms:6.1f}ms" if s.last_ms else "     ?"
+        mc      = ms_colour(s.last_ms)
+        pct_str = f"{s.uptime_pct:5.1f}%" if s.checks else "    ?"
+        hist    = sparkline(s.history)
+        host_d  = s.host[:23]
+
+        lines.append(f"  {status}  {col}{host_d:<24}{RESET}"
+                     f"{DIM}{ip_str:<16}{RESET}"
+                     f"{mc}{ms_str}{RESET}  "
+                     f"{DIM}{pct_str}{RESET}  "
+                     f"{col}{hist}{RESET}")
+
+    return lines
+
+def worker(state, interval, stop_evt, port):
+    state.ip = resolve(state.host)
+    while not stop_evt.is_set():
+        if port:
+            t0 = time.monotonic()
+            try:
+                s = socket.create_connection((state.host, port), timeout=2)
+                s.close()
+                ok = True
+            except Exception:
+                ok = False
+            ms = (time.monotonic() - t0) * 1000
+        else:
+            ok, ms = ping_once(state.host)
+        state.update(ok, ms)
+        stop_evt.wait(interval)
+
+def main():
+    p = argparse.ArgumentParser(
+        description="pingmap — live multi-host ping status board",
+        epilog="Examples:\n  pingmap host1 host2 host3\n  pingmap --file hosts.txt --interval 5\n  pingmap --port 443 api1 api2 api3")
+    p.add_argument("hosts",        nargs="*",        help="hosts to monitor")
+    p.add_argument("--file","-f",  default=None,     help="read hosts from file (one per line)")
+    p.add_argument("--interval","-i", type=float, default=3.0)
+    p.add_argument("--port","-p",  type=int, default=None,
+                   help="check TCP port instead of ICMP ping")
+    p.add_argument("--once",       action="store_true",
+                   help="check each host once and exit")
+    p.add_argument("--json",       action="store_true")
+    args = p.parse_args()
+
+    host_list = list(args.hosts)
+    if args.file:
+        try:
+            with open(args.file) as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#"):
+                        host_list.append(line)
+        except FileNotFoundError:
+            print(f"pingmap: file not found: {args.file}", file=sys.stderr); sys.exit(1)
+
+    if not host_list:
+        print("pingmap: no hosts specified. Try --help."); sys.exit(1)
+
+    states   = [HostState(h, args.port) for h in host_list]
+    stop_evt = threading.Event()
+    threads  = []
+
+    for s in states:
+        t = threading.Thread(target=worker,
+                             args=(s, args.interval, stop_evt, args.port),
+                             daemon=True)
+        t.start(); threads.append(t)
+
+    if args.once:
+        time.sleep(max(args.interval, 3))
+        stop_evt.set()
+        if args.json:
+            import json
+            print(json.dumps([{
+                "host": s.host, "ip": s.ip, "up": s.up,
+                "ms": round(s.last_ms, 1) if s.last_ms else None,
+            } for s in states], indent=2))
+        else:
+            for s in states:
+                col = GREEN if s.up else RED
+                ms  = f"{s.last_ms:.1f}ms" if s.last_ms else "?"
+                print(f"  {col}{'UP' if s.up else 'DOWN':5}{RESET}  "
+                      f"{s.host:<30}  {ms}")
+        sys.exit(0 if all(s.up for s in states) else 1)
+
+    signal.signal(signal.SIGINT, lambda s,f: (stop_evt.set(),
+                                              print(SHOW+"\n"), sys.exit(0)))
+    print(HIDE, end="")
+    lines_prev = 0
+    cols = shutil.get_terminal_size().columns
+
+    try:
+        while not stop_evt.is_set():
+            cols   = shutil.get_terminal_size().columns
+            output = render(states, args.interval, cols)
+            if lines_prev:
+                sys.stdout.write(UP(lines_prev))
+            for line in output:
+                print(f"\033[2K{line}")
+            sys.stdout.flush()
+            lines_prev = len(output)
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_evt.set()
+        print(SHOW)
+
+if __name__ == "__main__":
+    main()

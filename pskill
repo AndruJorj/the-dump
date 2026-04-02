@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# pskill — interactive process killer with fuzzy search.
+# Uses fzf for interactive selection; falls back to a numbered list.
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; YELLOW="\033[33m"; CYAN="\033[36m"
+
+usage() {
+    cat <<EOF
+pskill — interactive process killer
+
+Usage:
+  pskill [OPTIONS]
+
+Options:
+  --signal SIG     Signal to send (default: TERM). E.g. --signal KILL
+  --name PATTERN   Pre-filter by process name (substring)
+  --pid PID        Kill a specific PID directly (no interactive prompt)
+  --all            Show all processes including kernel threads
+  --dry-run        Show what would be killed without actually killing
+  -h, --help       This help
+
+Interactive mode (default):
+  Type to fuzzy-search. Enter to kill selected process. Esc to cancel.
+  Requires fzf for interactive mode; falls back to numbered list.
+
+Examples:
+  pskill
+  pskill --name firefox
+  pskill --signal KILL
+  pskill --pid 1234
+EOF
+    exit 0
+}
+
+SIGNAL="TERM"; NAME=""; PID=""; ALL=0; DRY=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --signal|-s) SIGNAL="$2"; shift 2 ;;
+        --name|-n)   NAME="$2";   shift 2 ;;
+        --pid|-p)    PID="$2";    shift 2 ;;
+        --all|-a)    ALL=1;       shift ;;
+        --dry-run)   DRY=1;       shift ;;
+        -h|--help)   usage ;;
+        *) echo "pskill: unknown option '$1'. Try --help." >&2; exit 1 ;;
+    esac
+done
+
+MY_PID=$$
+
+# ── Direct PID kill ───────────────────────────────────────────────────────────
+if [[ -n "$PID" ]]; then
+    name=$(ps -p "$PID" -o comm= 2>/dev/null || echo "?")
+    if [[ -z "$(ps -p "$PID" -o pid= 2>/dev/null)" ]]; then
+        echo -e "${RED}pskill: no process with PID $PID${RESET}" >&2; exit 1
+    fi
+    if [[ $DRY -eq 1 ]]; then
+        echo -e "${YELLOW}dry-run: would send SIG${SIGNAL} to PID ${PID} (${name})${RESET}"
+        exit 0
+    fi
+    kill -"${SIGNAL}" "$PID" && \
+        echo -e "${GREEN}✔  SIG${SIGNAL} sent to PID ${PID} (${name})${RESET}" || \
+        echo -e "${RED}✘  Failed to kill PID ${PID}${RESET}" >&2
+    exit $?
+fi
+
+# ── Build process list ────────────────────────────────────────────────────────
+# Format: PID %CPU %MEM RSS COMMAND
+ps_args="-eo pid,pcpu,pmem,rss,comm,args --sort=-pcpu"
+[[ $ALL -eq 0 ]] && ps_args+=" --no-headers"
+
+mapfile -t PROCS < <(
+    ps -eo pid,pcpu,pmem,rss,comm --sort=-pcpu --no-headers 2>/dev/null | \
+    awk -v mypid="$MY_PID" -v name_filter="$NAME" -v show_all="$ALL" '
+    {
+        pid=$1; cpu=$2; mem=$3; rss=$4; cmd=$5
+        if (pid == mypid) next
+        if (pid == 1 && !show_all) next
+        if (pid <= 2 && !show_all) next
+        if (name_filter != "" && index(tolower(cmd), tolower(name_filter)) == 0) next
+        printf "%7s  %5s%%cpu  %5s%%mem  %7sKB  %s\n", pid, cpu, mem, rss, cmd
+    }'
+)
+
+if [[ ${#PROCS[@]} -eq 0 ]]; then
+    echo -e "${YELLOW}pskill: no matching processes found.${RESET}"; exit 0
+fi
+
+# ── Interactive selection ─────────────────────────────────────────────────────
+echo -e "${BOLD}pskill${RESET}  ${DIM}SIG${SIGNAL}  ${#PROCS[@]} processes${RESET}\n"
+
+if command -v fzf &>/dev/null; then
+    HEADER="PID       %CPU     %MEM        RSS   NAME"
+    selected=$(printf '%s\n' "${PROCS[@]}" | \
+        fzf --prompt="kill> " \
+            --header="$HEADER" \
+            --height=40% \
+            --reverse \
+            --no-multi \
+            --color=header:italic \
+            2>/dev/null)
+else
+    # Numbered fallback
+    echo -e "${DIM}     PID       %CPU     %MEM        RSS   NAME${RESET}"
+    echo -e "${DIM}  $(printf '─%.0s' {1..60})${RESET}"
+    for i in "${!PROCS[@]}"; do
+        printf "  ${CYAN}%3d${RESET}  %s\n" "$((i+1))" "${PROCS[$i]}"
+    done
+    echo ""
+    read -rp "Enter number to kill (or q to quit): " choice
+    [[ "$choice" =~ ^[qQ]$ || -z "$choice" ]] && exit 0
+    if [[ ! "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#PROCS[@]} )); then
+        echo "pskill: invalid choice."; exit 1
+    fi
+    selected="${PROCS[$((choice-1))]}"
+fi
+
+[[ -z "$selected" ]] && { echo -e "${DIM}Cancelled.${RESET}"; exit 0; }
+
+kill_pid=$(echo "$selected" | awk '{print $1}')
+kill_name=$(echo "$selected" | awk '{print $NF}')
+
+echo ""
+echo -e "  ${BOLD}${RED}SIG${SIGNAL}${RESET} → PID ${BOLD}${kill_pid}${RESET} (${kill_name})"
+
+if [[ $DRY -eq 1 ]]; then
+    echo -e "  ${YELLOW}dry-run: no signal sent.${RESET}"; exit 0
+fi
+
+read -rp "  Confirm? [y/N] " confirm
+[[ ! "$confirm" =~ ^[yY]$ ]] && { echo -e "${DIM}  Cancelled.${RESET}"; exit 0; }
+
+if kill -"${SIGNAL}" "$kill_pid" 2>/dev/null; then
+    echo -e "  ${GREEN}✔  Done.${RESET}"
+else
+    echo -e "  ${RED}✘  Failed (permission denied?).${RESET}" >&2; exit 1
+fi

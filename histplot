@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""histplot — visualise which commands you actually live in, from shell history."""
+import sys, os, re, collections, argparse, shutil, time
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+CYAN="\033[36m"; GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"
+
+SPARKS = "▁▂▃▄▅▆▇█"
+
+HISTORY_CANDIDATES = [
+    os.environ.get("HISTFILE",""),
+    os.path.expanduser("~/.bash_history"),
+    os.path.expanduser("~/.zsh_history"),
+    os.path.expanduser("~/.sh_history"),
+    os.path.expanduser("~/.local/share/fish/fish_history"),
+]
+
+ZSH_META  = re.compile(r'^: \d+:\d+;')
+FISH_CMD  = re.compile(r'^\s+cmd: (.+)')
+
+def read_history(path):
+    commands = []
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line: continue
+                # Fish history format
+                m = FISH_CMD.match(line)
+                if m:
+                    commands.append(m.group(1)); continue
+                # Zsh extended history
+                if ZSH_META.match(line):
+                    line = ZSH_META.sub("", line)
+                if line.startswith("#") or not line: continue
+                commands.append(line)
+    except (FileNotFoundError, PermissionError):
+        pass
+    return commands
+
+def base_cmd(line):
+    """Extract the root command (first token, strip leading env vars)."""
+    line = line.strip()
+    # Skip env-var prefixes like FOO=bar cmd
+    while "=" in line.split()[0] if line.split() else "":
+        line = " ".join(line.split()[1:])
+    return line.split()[0] if line.split() else ""
+
+def since_timestamp(spec):
+    """Parse '1d', '7d', '1h' into a Unix timestamp (time.time() - delta)."""
+    if not spec: return 0
+    n = int(spec[:-1]) if spec[:-1].isdigit() else 1
+    unit = spec[-1].lower()
+    mult = {"s":1,"m":60,"h":3600,"d":86400,"w":604800}.get(unit, 86400)
+    return time.time() - n * mult
+
+def main():
+    p = argparse.ArgumentParser(
+        description="histplot — visualise shell command frequency",
+        epilog="Examples:\n  histplot\n  histplot --top 20\n  histplot --since 7d\n  histplot --full  (show full command, not just base)")
+    p.add_argument("--top","-n",   type=int,  default=20,  help="show top N commands (default 20)")
+    p.add_argument("--since",      default=None,            help="only count commands from last Nd/Nh/Nm")
+    p.add_argument("--full",       action="store_true",     help="use full command line, not just base verb")
+    p.add_argument("--file",       default=None,            help="explicit history file path")
+    p.add_argument("--bar-width",  type=int,  default=30,   help="bar width (default 30)")
+    p.add_argument("--json",       action="store_true",     help="output as JSON")
+    args = p.parse_args()
+
+    # Find history file
+    hist_file = args.file
+    if not hist_file:
+        for c in HISTORY_CANDIDATES:
+            if c and os.path.isfile(c):
+                hist_file = c; break
+
+    if not hist_file:
+        print("histplot: no history file found. Set HISTFILE or use --file.", file=sys.stderr)
+        sys.exit(1)
+
+    since_ts = since_timestamp(args.since) if args.since else 0
+    raw      = read_history(hist_file)
+
+    # Filter by time — only possible if we can parse zsh extended timestamps
+    # For bash/fish we have no per-line timestamps so --since is approximate
+    commands = []
+    for cmd in raw:
+        if not cmd.strip(): continue
+        commands.append(cmd)
+
+    # Count
+    if args.full:
+        keys = [c.strip() for c in commands]
+    else:
+        keys = [base_cmd(c) for c in commands if base_cmd(c)]
+
+    counter  = collections.Counter(keys)
+    top      = counter.most_common(args.top)
+    total    = len(keys)
+
+    if args.json:
+        import json
+        print(json.dumps({
+            "history_file": hist_file,
+            "total_commands": total,
+            "top": [{"command": cmd, "count": cnt,
+                     "pct": round(cnt/total*100, 1)} for cmd, cnt in top]
+        }, indent=2)); return
+
+    cols = shutil.get_terminal_size().columns
+    max_count = top[0][1] if top else 1
+    max_label = max(len(cmd) for cmd, _ in top) if top else 10
+
+    print(f"\n{BOLD}histplot{RESET}  {DIM}{hist_file}  {total:,} commands total{RESET}\n")
+    print(f"  {BOLD}{'COMMAND':<{max_label}}  {'COUNT':>6}  {'%':>5}  BAR{RESET}")
+    print(f"  {DIM}{'─'*max_label}  {'─'*6}  {'─'*5}  {'─'*args.bar_width}{RESET}")
+
+    for cmd, cnt in top:
+        pct      = cnt / total * 100
+        ratio    = cnt / max_count
+        filled   = int(args.bar_width * ratio)
+        spark_ch = SPARKS[min(int(ratio * (len(SPARKS)-1)), len(SPARKS)-1)]
+        if ratio > 0.7:   col = RED
+        elif ratio > 0.4: col = YELLOW
+        elif ratio > 0.2: col = GREEN
+        else:             col = CYAN
+        bar = f"{col}{spark_ch * filled}{DIM}{'░' * (args.bar_width - filled)}{RESET}"
+        print(f"  {BOLD}{cmd:<{max_label}}{RESET}  {col}{cnt:>6,}{RESET}  "
+              f"{DIM}{pct:>4.1f}%{RESET}  {bar}")
+
+    print(f"\n  {DIM}top {len(top)} of {len(counter):,} unique commands{RESET}\n")
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# todogrep — find TODO/FIXME/HACK/XXX annotations in source code.
+# Respects .gitignore when inside a git repo. Zero deps beyond grep+find.
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+RED="\033[31m"; YELLOW="\033[33m"; CYAN="\033[36m"; GREEN="\033[32m"; MAGENTA="\033[35m"
+
+usage() {
+    cat <<EOF
+todogrep — find TODO/FIXME/HACK/XXX annotations in source files
+
+Usage:
+  todogrep [OPTIONS] [PATH]
+
+Options:
+  --tags LIST        Comma-separated tags to search (default: TODO,FIXME,HACK,XXX,BUG,NOTE,OPTIMIZE)
+  --ext LIST         File extensions to include (e.g. py,js,go — default: common code files)
+  --exclude DIR      Directory to exclude (repeatable; default: .git,node_modules,vendor,dist,__pycache__)
+  --json             Output as JSON
+  --count            Show only counts per tag, not individual matches
+  --author NAME      Filter to comments containing this author/name
+  --no-git           Don't use git ls-files even inside a git repo
+  -q, --quiet        Suppress headers and summaries
+  -h, --help         This help
+
+Examples:
+  todogrep
+  todogrep --tags TODO,FIXME src/
+  todogrep --ext py,js --count
+  todogrep --json | python3 -m json.tool
+EOF
+    exit 0
+}
+
+# ── Defaults ────────────────────────────────────────────────────────────────
+TAGS="TODO,FIXME,HACK,XXX,BUG,NOTE,OPTIMIZE"
+EXTENSIONS="py,js,ts,jsx,tsx,go,rs,c,cpp,h,hpp,java,kt,rb,php,sh,bash,zsh,fish,lua,vim,yaml,yml,toml,md,html,css,scss,sql,r,swift"
+EXCLUDES=(.git node_modules vendor dist __pycache__ .next .cache build target)
+JSON_MODE=0; COUNT_MODE=0; AUTHOR=""; NO_GIT=0; QUIET=0; SEARCH_PATH="."
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --tags)    TAGS="$2";       shift 2 ;;
+        --ext)     EXTENSIONS="$2"; shift 2 ;;
+        --exclude) EXCLUDES+=("$2");shift 2 ;;
+        --json)    JSON_MODE=1;     shift ;;
+        --count)   COUNT_MODE=1;    shift ;;
+        --author)  AUTHOR="$2";     shift 2 ;;
+        --no-git)  NO_GIT=1;        shift ;;
+        -q|--quiet) QUIET=1;        shift ;;
+        -h|--help) usage ;;
+        -*) echo "todogrep: unknown option '$1'. Try --help." >&2; exit 1 ;;
+        *)  SEARCH_PATH="$1"; shift ;;
+    esac
+done
+
+# ── Build grep pattern ──────────────────────────────────────────────────────
+IFS=',' read -ra TAG_ARR <<< "$TAGS"
+PATTERN=$(IFS='|'; echo "${TAG_ARR[*]}")
+GREP_PAT="(${PATTERN})[:\s(]"
+
+# ── Build extension filter ──────────────────────────────────────────────────
+IFS=',' read -ra EXT_ARR <<< "$EXTENSIONS"
+NAME_FILTER=$(printf -- '--include=*.%s ' "${EXT_ARR[@]}")
+
+# ── Build exclude args ──────────────────────────────────────────────────────
+EXCLUDE_ARGS=()
+for ex in "${EXCLUDES[@]}"; do
+    EXCLUDE_ARGS+=("--exclude-dir=$ex")
+done
+
+# ── File list (prefer git ls-files inside a repo) ───────────────────────────
+if [[ $NO_GIT -eq 0 ]] && git -C "$SEARCH_PATH" rev-parse --git-dir &>/dev/null 2>&1; then
+    mapfile -t FILES < <(git -C "$SEARCH_PATH" ls-files 2>/dev/null | \
+        grep -E "\\.($(echo "$EXTENSIONS" | tr ',' '|'))$")
+    USE_GIT=1
+else
+    USE_GIT=0
+fi
+
+# ── Search ──────────────────────────────────────────────────────────────────
+if [[ $JSON_MODE -eq 1 ]]; then
+    echo "["
+    FIRST=1
+    grep_cmd=(grep -rn --color=never -E "$GREP_PAT" "${EXCLUDE_ARGS[@]}")
+    [[ $USE_GIT -eq 0 ]] && grep_cmd+=($NAME_FILTER)
+
+    while IFS=: read -r file line content; do
+        [[ -z "$content" ]] && continue
+        [[ -n "$AUTHOR" && "$content" != *"$AUTHOR"* ]] && continue
+        tag=$(echo "$content" | grep -oE "$PATTERN" | head -1)
+        # Escape JSON
+        content_json=$(echo "$content" | sed 's/\\/\\\\/g; s/"/\\"/g; s/	/\\t/g')
+        file_json=$(echo "$file" | sed 's/\\/\\\\/g; s/"/\\"/g')
+        [[ $FIRST -eq 1 ]] && FIRST=0 || echo ","
+        printf '  {"file":"%s","line":%s,"tag":"%s","text":"%s"}' \
+               "$file_json" "$line" "$tag" "$content_json"
+    done < <(
+        if [[ $USE_GIT -eq 1 ]]; then
+            printf '%s\n' "${FILES[@]}" | xargs grep -n --color=never -E "$GREP_PAT" 2>/dev/null
+        else
+            "${grep_cmd[@]}" "$SEARCH_PATH" 2>/dev/null
+        fi
+    )
+    echo ""
+    echo "]"
+    exit 0
+fi
+
+# ── Pretty output ────────────────────────────────────────────────────────────
+TAG_COLOUR() {
+    case "$1" in
+        TODO)     echo "$CYAN" ;;
+        FIXME)    echo "$RED" ;;
+        HACK)     echo "$YELLOW" ;;
+        XXX)      echo "$YELLOW" ;;
+        BUG)      echo "$RED" ;;
+        NOTE)     echo "$GREEN" ;;
+        OPTIMIZE) echo "$MAGENTA" ;;
+        *)        echo "$DIM" ;;
+    esac
+}
+
+declare -A TAG_COUNT
+declare -A FILE_COUNT
+TOTAL=0
+
+[[ $QUIET -eq 0 ]] && echo -e "\n${BOLD}todogrep${RESET}  ${DIM}${SEARCH_PATH}  tags: ${TAGS}${RESET}\n"
+
+prev_file=""
+
+do_search() {
+    if [[ $USE_GIT -eq 1 ]]; then
+        printf '%s\n' "${FILES[@]}" | xargs grep -n --color=never -E "$GREP_PAT" 2>/dev/null
+    else
+        grep -rn --color=never -E "$GREP_PAT" "${EXCLUDE_ARGS[@]}" $NAME_FILTER "$SEARCH_PATH" 2>/dev/null
+    fi
+}
+
+while IFS=: read -r file lineno content; do
+    [[ -z "$content" ]] && continue
+    [[ -n "$AUTHOR" && "$content" != *"$AUTHOR"* ]] && continue
+
+    tag=$(echo "$content" | grep -oE "$PATTERN" | head -1)
+    col=$(TAG_COLOUR "$tag")
+    TAG_COUNT[$tag]=$(( ${TAG_COUNT[$tag]:-0} + 1 ))
+    FILE_COUNT[$file]=$(( ${FILE_COUNT[$file]:-0} + 1 ))
+    TOTAL=$(( TOTAL + 1 ))
+
+    [[ $COUNT_MODE -eq 1 ]] && continue
+
+    # Print file header on change
+    if [[ "$file" != "$prev_file" ]]; then
+        [[ -n "$prev_file" ]] && echo ""
+        echo -e "  ${BOLD}${file}${RESET}"
+        prev_file="$file"
+    fi
+
+    # Trim and highlight the tag in the content
+    trimmed=$(echo "$content" | sed 's/^[[:space:]]*//')
+    highlighted=$(echo "$trimmed" | sed "s/${tag}/${col}${BOLD}${tag}${RESET}/g")
+    printf "  ${DIM}%5d${RESET}  %s\n" "$lineno" "$highlighted"
+done < <(do_search | sort -t: -k1,1 -k2,2n)
+
+# ── Summary ────────────────────────────────────────────────────────────────
+[[ $QUIET -eq 1 ]] && exit 0
+
+echo -e "\n${DIM}───────────────────────────────${RESET}"
+printf "${BOLD}%-10s %6s${RESET}\n" "TAG" "COUNT"
+for tag in "${TAG_ARR[@]}"; do
+    c=${TAG_COUNT[$tag]:-0}
+    [[ $c -eq 0 ]] && continue
+    col=$(TAG_COLOUR "$tag")
+    printf "${col}${BOLD}%-10s${RESET} %6d\n" "$tag" "$c"
+done
+echo -e "${DIM}───────────────────────────────${RESET}"
+printf "${BOLD}%-10s %6d${RESET}\n" "TOTAL" "$TOTAL"
+printf "${DIM}%-10s %6d${RESET}\n" "files" "${#FILE_COUNT[@]}"
+echo ""

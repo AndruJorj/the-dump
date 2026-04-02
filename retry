@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# retry — re-run a command until it succeeds, with configurable delay and limit.
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; YELLOW="\033[33m"; CYAN="\033[36m"
+
+usage() {
+    cat <<EOF
+retry — run a command until it succeeds
+
+Usage:
+  retry [OPTIONS] -- COMMAND [ARGS...]
+  retry [OPTIONS] COMMAND [ARGS...]
+
+Options:
+  -n, --max N        Max attempts (default: unlimited, 0 = unlimited)
+  -d, --delay N      Seconds between attempts (default: 2)
+  -b, --backoff      Exponential backoff (doubles delay each attempt, max 60s)
+  -t, --timeout N    Seconds before giving up on a single run (needs 'timeout' cmd)
+  -v, --verbose      Show attempt number and timing
+  -q, --quiet        Suppress retry messages (only show command output)
+      --on-success CMD   Run CMD when command finally succeeds
+      --on-fail CMD      Run CMD if all retries are exhausted
+  -h, --help         This help
+
+Examples:
+  retry curl https://example.com/file.tar.gz -o file.tar.gz
+  retry -n 5 -d 5 -- ping -c1 192.168.1.1
+  retry -b -n 10 -- systemctl start myservice
+EOF
+    exit 0
+}
+
+MAX=0; DELAY=2; BACKOFF=0; TIMEOUT=""; VERBOSE=1; QUIET=0
+ON_SUCCESS=""; ON_FAIL=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -n|--max)      MAX="$2";        shift 2 ;;
+        -d|--delay)    DELAY="$2";      shift 2 ;;
+        -b|--backoff)  BACKOFF=1;       shift   ;;
+        -t|--timeout)  TIMEOUT="$2";    shift 2 ;;
+        -v|--verbose)  VERBOSE=1;       shift   ;;
+        -q|--quiet)    QUIET=1;         shift   ;;
+        --on-success)  ON_SUCCESS="$2"; shift 2 ;;
+        --on-fail)     ON_FAIL="$2";    shift 2 ;;
+        -h|--help)     usage ;;
+        --)            shift; break ;;
+        *)             break ;;
+    esac
+done
+
+if [[ $# -eq 0 ]]; then
+    echo "retry: no command given. Try --help." >&2; exit 1
+fi
+
+CMD=("$@")
+attempt=0
+current_delay="$DELAY"
+t_start=$(date +%s)
+
+log() {
+    [[ $QUIET -eq 1 ]] && return
+    echo -e "$*" >&2
+}
+
+while true; do
+    attempt=$(( attempt + 1 ))
+
+    if [[ $MAX -gt 0 && $attempt -gt $MAX ]]; then
+        log "\n${RED}${BOLD}✘  retry: gave up after ${MAX} attempt(s).${RESET}"
+        [[ -n "$ON_FAIL" ]] && eval "$ON_FAIL"
+        exit 1
+    fi
+
+    log "${DIM}[retry #${attempt}${MAX:+/${MAX}}]${RESET} ${CYAN}${CMD[*]}${RESET}"
+
+    t0=$(date +%s%3N)
+    if [[ -n "$TIMEOUT" && $(command -v timeout) ]]; then
+        timeout "$TIMEOUT" "${CMD[@]}"
+    else
+        "${CMD[@]}"
+    fi
+    rc=$?
+    t1=$(date +%s%3N)
+    ms=$(( t1 - t0 ))
+
+    if [[ $rc -eq 0 ]]; then
+        elapsed=$(( $(date +%s) - t_start ))
+        log "${GREEN}${BOLD}✔  retry: succeeded on attempt #${attempt} (${ms}ms, total ${elapsed}s)${RESET}"
+        [[ -n "$ON_SUCCESS" ]] && eval "$ON_SUCCESS"
+        exit 0
+    fi
+
+    log "${YELLOW}  ↳ exited ${rc} in ${ms}ms — waiting ${current_delay}s…${RESET}"
+    sleep "$current_delay"
+
+    if [[ $BACKOFF -eq 1 ]]; then
+        current_delay=$(( current_delay * 2 ))
+        [[ $current_delay -gt 60 ]] && current_delay=60
+    fi
+done

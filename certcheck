@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""certcheck — check TLS/SSL certificate expiry for one or more domains."""
+import ssl, socket, sys, datetime, argparse, concurrent.futures
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"; CYAN="\033[36m"
+
+def check_cert(host, port=443, timeout=8):
+    """Returns dict with cert info or raises."""
+    ctx = ssl.create_default_context()
+    try:
+        conn = ctx.wrap_socket(
+            socket.create_connection((host, port), timeout=timeout),
+            server_hostname=host)
+        cert = conn.getpeercert()
+        conn.close()
+    except ssl.SSLCertVerificationError as e:
+        return {"host": host, "port": port, "error": f"Cert verification failed: {e.reason}",
+                "valid": False}
+    except ssl.SSLError as e:
+        return {"host": host, "port": port, "error": str(e), "valid": False}
+    except (socket.timeout, socket.gaierror, OSError) as e:
+        return {"host": host, "port": port, "error": str(e), "valid": False}
+
+    # Parse expiry
+    not_after_str  = cert.get("notAfter", "")
+    not_before_str = cert.get("notBefore", "")
+    fmt = "%b %d %H:%M:%S %Y %Z"
+    try:
+        not_after  = datetime.datetime.strptime(not_after_str,  fmt).replace(tzinfo=datetime.timezone.utc)
+        not_before = datetime.datetime.strptime(not_before_str, fmt).replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        not_after = not_before = None
+
+    now      = datetime.datetime.now(datetime.timezone.utc)
+    days_left = (not_after - now).days if not_after else None
+
+    # Subject / SANs
+    subject  = dict(x[0] for x in cert.get("subject", []))
+    cn       = subject.get("commonName", "?")
+    sans     = [v for t, v in cert.get("subjectAltName", []) if t == "DNS"]
+    issuer   = dict(x[0] for x in cert.get("issuer", []))
+    issuer_o = issuer.get("organizationName", issuer.get("commonName", "?"))
+
+    return {
+        "host":       host,
+        "port":       port,
+        "valid":      True,
+        "cn":         cn,
+        "sans":       sans,
+        "issuer":     issuer_o,
+        "not_before": not_before,
+        "not_after":  not_after,
+        "days_left":  days_left,
+        "error":      None,
+    }
+
+def status_colour(days, warn):
+    if days is None:   return DIM
+    if days < 0:       return RED + BOLD
+    if days < 7:       return RED
+    if days < warn:    return YELLOW
+    return GREEN
+
+def status_label(days):
+    if days is None: return "unknown"
+    if days < 0:     return f"EXPIRED {abs(days)}d ago"
+    if days == 0:    return "expires TODAY"
+    return f"{days}d remaining"
+
+def fmt_date(dt):
+    if dt is None: return "?"
+    return dt.strftime("%Y-%m-%d %H:%M UTC")
+
+def main():
+    p = argparse.ArgumentParser(description="certcheck — SSL/TLS certificate checker")
+    p.add_argument("hosts",       nargs="+",    help="hostnames to check")
+    p.add_argument("--port","-p", type=int, default=443, help="port (default 443)")
+    p.add_argument("--warn","-w", type=int, default=30,
+                   help="warn when cert expires within N days (default 30)")
+    p.add_argument("--timeout",   type=float, default=8.0)
+    p.add_argument("--json",      action="store_true")
+    p.add_argument("--quiet","-q",action="store_true", help="only print warnings/errors")
+    p.add_argument("--parallel",  action="store_true", help="check all hosts in parallel")
+    args = p.parse_args()
+
+    def run_one(host):
+        port = args.port
+        if ":" in host:
+            host, _, p2 = host.partition(":")
+            try: port = int(p2)
+            except ValueError: pass
+        return check_cert(host, port, args.timeout)
+
+    if args.parallel:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            results = list(ex.map(run_one, args.hosts))
+    else:
+        results = [run_one(h) for h in args.hosts]
+
+    if args.json:
+        import json
+        def dt_serial(o):
+            if isinstance(o, datetime.datetime): return o.isoformat()
+            raise TypeError
+        print(json.dumps(results, default=dt_serial, indent=2))
+        sys.exit(any(
+            r.get("error") or (r.get("days_left") or 999) < args.warn
+            for r in results))
+
+    print()
+    any_bad = False
+    for r in results:
+        host = r["host"]; port = r.get("port", 443)
+        host_str = f"{host}" + (f":{port}" if port != 443 else "")
+
+        if r.get("error"):
+            print(f"  {RED}{BOLD}✘{RESET}  {BOLD}{host_str}{RESET}  "
+                  f"{RED}{r['error']}{RESET}")
+            any_bad = True
+            continue
+
+        days  = r["days_left"]
+        col   = status_colour(days, args.warn)
+        label = status_label(days)
+
+        if args.quiet and (days is None or days >= args.warn):
+            continue
+
+        print(f"  {col}{BOLD}{'✘' if (days or 999) < 7 else '●'}{RESET}  "
+              f"{BOLD}{host_str}{RESET}  "
+              f"{col}{BOLD}{label}{RESET}")
+
+        if not args.quiet:
+            print(f"     {DIM}CN:     {r['cn']}{RESET}")
+            print(f"     {DIM}Issuer: {r['issuer']}{RESET}")
+            print(f"     {DIM}Valid:  {fmt_date(r['not_before'])} → {fmt_date(r['not_after'])}{RESET}")
+            if r["sans"]:
+                sans_str = ", ".join(r["sans"][:5])
+                extra    = f" … +{len(r['sans'])-5} more" if len(r["sans"]) > 5 else ""
+                print(f"     {DIM}SANs:   {sans_str}{extra}{RESET}")
+        print()
+
+        if days is not None and days < args.warn:
+            any_bad = True
+
+    sys.exit(1 if any_bad else 0)
+
+if __name__ == "__main__":
+    main()

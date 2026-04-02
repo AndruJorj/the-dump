@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""epoch — convert between Unix timestamps and human-readable dates."""
+import sys, time, datetime, re, argparse, math
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; CYAN="\033[36m"; YELLOW="\033[33m"
+
+def parse_relative(s):
+    """Parse relative expressions like 'now-1h', 'now+7d', 'now-30m'."""
+    s = s.lower().strip()
+    if s == "now": return time.time()
+    m = re.match(r'^now\s*([+-])\s*(\d+)\s*([smhd]?)$', s)
+    if not m: return None
+    sign, n, unit = m.groups()
+    n = int(n)
+    multipliers = {"s": 1, "m": 60, "h": 3600, "d": 86400, "": 1}
+    delta = n * multipliers.get(unit, 1)
+    return time.time() + (delta if sign == "+" else -delta)
+
+def parse_input(s):
+    """Detect whether input is a timestamp or a date string."""
+    s = s.strip()
+
+    # Relative expression
+    rel = parse_relative(s)
+    if rel is not None: return rel, "relative"
+
+    # Pure integer or float → treat as epoch
+    try:
+        ts = float(s)
+        # Sanity check: reject obviously wrong timestamps
+        if 0 < ts < 2**32:
+            return ts, "epoch"
+    except ValueError:
+        pass
+
+    # Date string — try common formats
+    formats = [
+        ("%Y-%m-%dT%H:%M:%S", "datetime"),
+        ("%Y-%m-%dT%H:%M:%SZ","datetime"),
+        ("%Y-%m-%d %H:%M:%S", "datetime"),
+        ("%Y-%m-%d %H:%M",    "datetime"),
+        ("%Y-%m-%d",          "date"),
+        ("%d/%m/%Y %H:%M:%S", "datetime"),
+        ("%d/%m/%Y",          "date"),
+        ("%m/%d/%Y",          "date"),
+        ("%d %b %Y",          "date"),
+        ("%d %B %Y",          "date"),
+    ]
+    for fmt, kind in formats:
+        try:
+            dt = datetime.datetime.strptime(s, fmt)
+            return dt.timestamp(), kind
+        except ValueError:
+            continue
+
+    raise ValueError(f"Cannot parse: {s!r}")
+
+def fmt_all(ts):
+    dt_local = datetime.datetime.fromtimestamp(ts)
+    dt_utc   = datetime.datetime.utcfromtimestamp(ts)
+    ms       = int((ts % 1) * 1000)
+
+    rows = [
+        ("Unix epoch",  f"{int(ts)}"),
+        ("Unix (ms)",   f"{int(ts * 1000)}"),
+        ("Local",       dt_local.strftime(f"%Y-%m-%d %H:%M:%S.{ms:03d}")),
+        ("UTC",         dt_utc.strftime(f"%Y-%m-%d %H:%M:%S.{ms:03d} UTC")),
+        ("ISO 8601",    dt_local.strftime("%Y-%m-%dT%H:%M:%S") +
+                        (f"+00:00" if time.timezone == 0 else
+                         dt_local.strftime("%z")[:3]+":"+dt_local.strftime("%z")[3:])),
+        ("RFC 2822",    dt_utc.strftime("%a, %d %b %Y %H:%M:%S +0000")),
+        ("Day of week", dt_local.strftime("%A")),
+        ("Week number", dt_local.strftime("Week %W of %Y")),
+    ]
+
+    # Relative to now
+    now   = time.time()
+    delta = ts - now
+    abs_d = abs(delta)
+    if abs_d < 60:        rel = f"{abs_d:.0f}s {'from now' if delta>=0 else 'ago'}"
+    elif abs_d < 3600:    rel = f"{abs_d/60:.0f}m {'from now' if delta>=0 else 'ago'}"
+    elif abs_d < 86400:   rel = f"{abs_d/3600:.1f}h {'from now' if delta>=0 else 'ago'}"
+    elif abs_d < 2592000: rel = f"{abs_d/86400:.0f}d {'from now' if delta>=0 else 'ago'}"
+    else:                  rel = f"{abs_d/2592000:.1f} months {'from now' if delta>=0 else 'ago'}"
+    rows.append(("Relative", rel))
+
+    return rows
+
+def main():
+    p = argparse.ArgumentParser(
+        description="epoch — Unix timestamp ↔ human date converter",
+        epilog="""Examples:
+  epoch                       show current time in all formats
+  epoch 1700000000            convert epoch to human date
+  epoch '2024-06-15 09:30'    convert date to epoch
+  epoch now                   current epoch
+  epoch now-1h                one hour ago
+  epoch now+7d                7 days from now
+""")
+    p.add_argument("input", nargs="*",  help="timestamp, date, or relative expression")
+    p.add_argument("--json",action="store_true", help="JSON output")
+    p.add_argument("--utc", action="store_true", help="treat input date as UTC")
+    args = p.parse_args()
+
+    inputs = args.input or ["now"]
+
+    for raw in inputs:
+        try:
+            ts, kind = parse_input(" ".join(inputs) if len(inputs) > 1 else raw)
+        except ValueError as e:
+            print(f"epoch: {e}", file=sys.stderr); sys.exit(1)
+
+        if args.json:
+            import json
+            rows = fmt_all(ts)
+            print(json.dumps({"timestamp": ts, "fields": dict(rows)}, indent=2))
+            break
+
+        rows = fmt_all(ts)
+        print(f"\n{BOLD}epoch{RESET}  {DIM}{raw}{RESET}")
+        print()
+        max_k = max(len(k) for k, _ in rows)
+        for k, v in rows:
+            col = GREEN if k in ("Unix epoch","Local") else (CYAN if k == "Relative" else RESET)
+            print(f"  {BOLD}{k:<{max_k}}{RESET}  {col}{v}{RESET}")
+        print()
+        # Only process first arg if multiple
+        break
+
+if __name__ == "__main__":
+    main()

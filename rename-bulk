@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""rename-bulk — safely rename files with regex substitution. Preview by default."""
+import sys, os, re, argparse, shutil
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; YELLOW="\033[33m"; CYAN="\033[36m"
+
+def apply_rule(name, rule, flags):
+    """Apply a sed-style 's/pat/repl/' rule or a built-in transform."""
+    # Built-in transforms
+    if rule == "--lower":   return name.lower()
+    if rule == "--upper":   return name.upper()
+    if rule == "--spaces":  return re.sub(r'\s+', '_', name)
+    if rule == "--strip":   return name.strip()
+    if rule == "--camel":
+        return re.sub(r'[_\-\s]+([a-z])', lambda m: m.group(1).upper(), name)
+
+    # sed-style s/pattern/replacement/[flags]
+    m = re.match(r'^s/((?:[^/\\]|\\.)+)/((?:[^/\\]|\\.)*)/([giG]*)$', rule)
+    if not m:
+        raise ValueError(f"Invalid rule: {rule!r}. Use s/pattern/replacement/ or --lower/--upper/--spaces")
+    pat, repl, rf = m.groups()
+    re_flags = re.IGNORECASE if 'i' in rf or 'I' in rf else 0
+    repl = repl.replace(r'\n', '\n').replace(r'\t', '\t')
+    if 'g' in rf or 'G' in rf:
+        return re.sub(pat, repl, name, flags=re_flags)
+    else:
+        return re.sub(pat, repl, name, count=1, flags=re_flags)
+
+def main():
+    p = argparse.ArgumentParser(
+        description="rename-bulk — rename files with pattern substitution",
+        epilog="""Examples:
+  rename-bulk 's/IMG_/photo_/' *.jpg
+  rename-bulk --preview 's/\\s+/_/g' *.mp3
+  rename-bulk --lower *.TXT
+  rename-bulk 's/\\.jpeg$/.jpg/' *.jpeg
+  rename-bulk --spaces --lower *.csv
+  rename-bulk 's/^(\\d+)_/\\1-/' report_*.pdf""")
+    p.add_argument("rule",         help="s/pattern/replacement/ rule, or --lower/--upper/--spaces")
+    p.add_argument("files",        nargs="+",           help="files to rename")
+    p.add_argument("--preview","-n",action="store_true",help="show changes without renaming (default if >5 files)")
+    p.add_argument("--apply","-y", action="store_true", help="force apply (skip confirmation)")
+    p.add_argument("--dirs","-d",  action="store_true", help="include directories")
+    p.add_argument("--ext",        action="store_true", help="also apply rule to the extension")
+    p.add_argument("--verbose","-v",action="store_true",help="show all files, including unchanged")
+    args = p.parse_args()
+
+    # Resolve files
+    candidates = []
+    for f in args.files:
+        if not os.path.exists(f):
+            print(f"{YELLOW}skip:{RESET} {f} (not found)")
+            continue
+        if os.path.isdir(f) and not args.dirs:
+            continue
+        candidates.append(f)
+
+    if not candidates:
+        print("rename-bulk: no files to process."); sys.exit(0)
+
+    # Compute renames
+    plan = []  # list of (src, dst, changed)
+    errors = []
+    for src in candidates:
+        dirpart  = os.path.dirname(src)
+        basename = os.path.basename(src)
+
+        if args.ext:
+            name_part = basename
+        else:
+            root, ext = os.path.splitext(basename)
+            try:
+                new_root = apply_rule(root, args.rule, 0)
+            except ValueError as e:
+                errors.append(str(e)); continue
+            new_name = new_root + ext
+            plan.append((src, os.path.join(dirpart, new_name) if dirpart else new_name,
+                         new_name != basename))
+            continue
+
+        try:
+            new_basename = apply_rule(basename, args.rule, 0)
+        except ValueError as e:
+            errors.append(str(e)); break
+        plan.append((src, os.path.join(dirpart, new_basename) if dirpart else new_basename,
+                     new_basename != basename))
+
+    if errors:
+        for e in errors: print(f"{RED}error:{RESET} {e}", file=sys.stderr)
+        sys.exit(1)
+
+    changes = [(src, dst) for src, dst, changed in plan if changed]
+
+    # Show preview
+    for src, dst, changed in plan:
+        if not changed and not args.verbose: continue
+        if changed:
+            print(f"  {DIM}{src}{RESET}  →  {GREEN}{os.path.basename(dst)}{RESET}")
+        else:
+            print(f"  {DIM}{src}  (unchanged){RESET}")
+
+    if not changes:
+        print(f"{DIM}No files would be renamed.{RESET}"); return
+
+    print(f"\n  {len(changes)} file(s) would be renamed.")
+
+    # Decide whether to apply
+    if args.preview or (not args.apply and len(candidates) > 5):
+        if not args.apply:
+            print(f"{YELLOW}  Preview only. Use --apply to rename, or --apply with fewer files for auto-confirm.{RESET}")
+        return
+
+    if not args.apply and len(candidates) <= 5:
+        ans = input("  Apply? [y/N] ")
+        if ans.lower() != "y":
+            print(f"{DIM}  Aborted.{RESET}"); return
+
+    # Apply
+    done = 0
+    for src, dst in changes:
+        if os.path.exists(dst) and os.path.abspath(dst) != os.path.abspath(src):
+            print(f"{RED}  skip:{RESET} {dst} already exists"); continue
+        try:
+            os.rename(src, dst)
+            done += 1
+        except OSError as e:
+            print(f"{RED}  error:{RESET} {src}: {e}")
+
+    print(f"{GREEN}✔  {done} file(s) renamed.{RESET}")
+
+if __name__ == "__main__":
+    main()

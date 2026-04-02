@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""micmute-indicator — tiny always-on-top window showing microphone mute state.
+Shows 🎙 green when active, 🔴 red when muted. Click to toggle.
+Deps: tkinter (stdlib) + amixer (alsa-utils) or pactl (pulseaudio/pipewire).
+"""
+import tkinter as tk
+import subprocess, shutil, sys, threading, time, argparse
+
+# ── Mic control backend ──────────────────────────────────────────────────────
+
+def get_backend():
+    if shutil.which("pactl"):    return "pactl"
+    if shutil.which("amixer"):   return "amixer"
+    return None
+
+def mic_is_muted(backend):
+    try:
+        if backend == "pactl":
+            out = subprocess.check_output(
+                ["pactl", "get-source-mute", "@DEFAULT_SOURCE@"], text=True)
+            return "yes" in out.lower()
+        else:  # amixer
+            out = subprocess.check_output(
+                ["amixer", "get", "Capture"], text=True)
+            return "[off]" in out.lower()
+    except Exception:
+        return None  # unknown
+
+def toggle_mute(backend):
+    try:
+        if backend == "pactl":
+            subprocess.call(["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "toggle"])
+        else:
+            subprocess.call(["amixer", "set", "Capture", "toggle"])
+    except Exception:
+        pass
+
+# ── UI ───────────────────────────────────────────────────────────────────────
+
+def main():
+    p = argparse.ArgumentParser(description="micmute-indicator")
+    p.add_argument("--pos",    default="SE",   help="corner NE/NW/SE/SW")
+    p.add_argument("--size",   default=22, type=int, help="font size")
+    p.add_argument("--interval", default=1.5, type=float, help="poll interval (s)")
+    args = p.parse_args()
+
+    backend = get_backend()
+    if not backend:
+        print("micmute-indicator: need pactl or amixer.", file=sys.stderr); sys.exit(1)
+
+    root = tk.Tk()
+    root.title("micmute")
+    root.overrideredirect(True)
+    root.attributes("-topmost", True)
+    try: root.attributes("-alpha", 0.85)
+    except: pass
+
+    state_var = tk.StringVar(value="…")
+    label = tk.Label(root, textvariable=state_var,
+                     font=("Monospace", args.size, "bold"),
+                     fg="white", bg="#1a1a1a", padx=6, pady=4)
+    label.pack()
+
+    def update_state():
+        muted = mic_is_muted(backend)
+        if muted is None:
+            state_var.set("MIC ?")
+            label.configure(bg="#444444")
+        elif muted:
+            state_var.set("🔴 MIC")
+            label.configure(bg="#660000")
+        else:
+            state_var.set("🎙 MIC")
+            label.configure(bg="#006622")
+
+    def poll():
+        while True:
+            root.after(0, update_state)
+            time.sleep(args.interval)
+
+    def on_click(e):
+        toggle_mute(backend)
+        time.sleep(0.1)
+        update_state()
+
+    _drag = {}
+    def on_press(e): _drag["x"] = e.x; _drag["y"] = e.y
+    def on_drag(e):
+        root.geometry(f"+{root.winfo_x()+e.x-_drag['x']}+{root.winfo_y()+e.y-_drag['y']}")
+
+    label.bind("<ButtonPress-1>",  on_click)
+    label.bind("<ButtonPress-2>",  on_press)
+    label.bind("<B2-Motion>",      on_drag)
+    root.bind("<ButtonPress-3>",   lambda e: root.destroy())
+    root.bind("<Escape>",          lambda e: root.destroy())
+
+    def place():
+        root.update_idletasks()
+        w = root.winfo_reqwidth(); h = root.winfo_reqheight()
+        sw = root.winfo_screenwidth(); sh = root.winfo_screenheight()
+        m = 10
+        positions = {"NE":(sw-w-m,m),"NW":(m,m),"SE":(sw-w-m,sh-h-40),"SW":(m,sh-h-40)}
+        x,y = positions.get(args.pos.upper(), (sw-w-m, sh-h-40))
+        root.geometry(f"{w}x{h}+{x}+{y}")
+
+    update_state()
+    place()
+    threading.Thread(target=poll, daemon=True).start()
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()

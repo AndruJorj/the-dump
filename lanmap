@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# lanmap — discover live hosts on the local network using parallel ping + arp.
+# Zero deps: uses ping, arp, ip/ifconfig — all standard on Linux.
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; CYAN="\033[36m"; RED="\033[31m"
+
+usage() {
+    cat <<EOF
+lanmap — scan local network for live hosts
+
+Usage:
+  lanmap [SUBNET]          Scan subnet (default: auto-detect local /24)
+  lanmap 192.168.1.0/24
+  lanmap 10.0.0.0/24
+
+Options:
+  --timeout N     Ping timeout per host in seconds (default: 1)
+  --jobs N        Parallel ping jobs (default: 64)
+  --no-resolve    Skip reverse DNS resolution
+  --json          Output as JSON
+  --arp-only      Skip ping, use ARP table only (faster, less complete)
+  -h, --help      This help
+
+Note: Scanning networks you don't own may be illegal. Only use on your own networks.
+EOF
+    exit 0
+}
+
+TIMEOUT=1; JOBS=64; NO_RESOLVE=0; JSON=0; ARP_ONLY=0; SUBNET=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --timeout) TIMEOUT="$2"; shift 2 ;;
+        --jobs)    JOBS="$2";    shift 2 ;;
+        --no-resolve) NO_RESOLVE=1; shift ;;
+        --json)    JSON=1;       shift ;;
+        --arp-only) ARP_ONLY=1; shift ;;
+        -h|--help) usage ;;
+        -*) echo "lanmap: unknown option '$1'. Try --help." >&2; exit 1 ;;
+        *)  SUBNET="$1"; shift ;;
+    esac
+done
+
+# ── Auto-detect local subnet ──────────────────────────────────────────────────
+detect_subnet() {
+    # Try ip route
+    local gw_iface; gw_iface=$(ip route show default 2>/dev/null | awk '/default/{print $5}' | head -1)
+    if [[ -n "$gw_iface" ]]; then
+        local net; net=$(ip route show dev "$gw_iface" 2>/dev/null | grep -v default | \
+            grep -oP '[\d.]+/\d+' | head -1)
+        [[ -n "$net" ]] && echo "$net" && return
+    fi
+    # Fallback: guess from default gateway
+    local gw; gw=$(ip route show default 2>/dev/null | awk '/default/{print $3}' | head -1)
+    if [[ -n "$gw" ]]; then
+        local prefix; prefix=$(echo "$gw" | cut -d. -f1-3)
+        echo "${prefix}.0/24"; return
+    fi
+    echo "192.168.1.0/24"
+}
+
+[[ -z "$SUBNET" ]] && SUBNET=$(detect_subnet)
+
+# ── Parse CIDR ────────────────────────────────────────────────────────────────
+IFS='/' read -r BASE_ADDR PREFIX_LEN <<< "$SUBNET"
+[[ -z "$PREFIX_LEN" ]] && PREFIX_LEN=24
+
+# Calculate host range from CIDR (support /24 and /16 only for simplicity)
+ip_to_int() {
+    IFS=. read -r a b c d <<< "$1"
+    echo $(( a<<24 | b<<16 | c<<8 | d ))
+}
+
+int_to_ip() {
+    echo "$(( ($1>>24) & 255 )).$(( ($1>>16) & 255 )).$(( ($1>>8) & 255 )).$(( $1 & 255 ))"
+}
+
+MASK=$(( 0xFFFFFFFF << (32 - PREFIX_LEN) & 0xFFFFFFFF ))
+NET_INT=$(( $(ip_to_int "$BASE_ADDR") & MASK ))
+BROADCAST=$(( NET_INT | ~MASK & 0xFFFFFFFF ))
+HOST_COUNT=$(( BROADCAST - NET_INT - 1 ))
+
+if [[ $HOST_COUNT -le 0 || $HOST_COUNT -gt 65534 ]]; then
+    echo "lanmap: only /16 to /30 subnets supported." >&2; exit 1
+fi
+
+[[ $JSON -eq 0 ]] && \
+    echo -e "\n${BOLD}lanmap${RESET}  scanning ${CYAN}${SUBNET}${RESET}  "  \
+            "${DIM}${HOST_COUNT} hosts  timeout=${TIMEOUT}s  jobs=${JOBS}${RESET}\n"
+
+# ── Ping sweep ────────────────────────────────────────────────────────────────
+TMP=$(mktemp -d)
+trap "rm -rf $TMP" EXIT
+
+ping_host() {
+    local ip="$1"
+    if ping -c1 -W"$TIMEOUT" -q "$ip" &>/dev/null; then
+        echo "$ip" >> "$TMP/live"
+    fi
+}
+
+export -f ping_host
+export TIMEOUT TMP
+
+if [[ $ARP_ONLY -eq 0 ]]; then
+    # Generate all IPs and ping in parallel
+    {
+        for ((i=NET_INT+1; i<BROADCAST; i++)); do
+            echo "$(int_to_ip $i)"
+        done
+    } | xargs -P "$JOBS" -I{} bash -c 'ping_host "$@"' _ {}
+fi
+
+# ── ARP lookup ────────────────────────────────────────────────────────────────
+declare -A ARP_TABLE
+while IFS= read -r line; do
+    ip=$(echo "$line"  | grep -oP '[\d.]+(?= \(|\))')
+    mac=$(echo "$line" | grep -oP '[0-9a-f:]{17}')
+    [[ -n "$ip" && -n "$mac" ]] && ARP_TABLE[$ip]="$mac"
+done < <(arp -n 2>/dev/null || ip neigh 2>/dev/null)
+
+# Add ARP-only hosts not in ping results
+for ip in "${!ARP_TABLE[@]}"; do
+    ip_int=$(ip_to_int "$ip")
+    if [[ $ip_int -gt $NET_INT && $ip_int -lt $BROADCAST ]]; then
+        grep -qxF "$ip" "$TMP/live" 2>/dev/null || echo "$ip" >> "$TMP/live"
+    fi
+done
+
+# ── Collect and sort results ──────────────────────────────────────────────────
+[[ ! -f "$TMP/live" ]] && { echo -e "${YELLOW}  No live hosts found.${RESET}\n"; exit 0; }
+
+mapfile -t LIVE < <(sort -t. -k4 -n "$TMP/live" | sort -u)
+
+if [[ $JSON -eq 1 ]]; then
+    echo "["
+    first=1
+    for ip in "${LIVE[@]}"; do
+        mac="${ARP_TABLE[$ip]:-}"
+        hostname=""
+        [[ $NO_RESOLVE -eq 0 ]] && hostname=$(getent hosts "$ip" 2>/dev/null | awk '{print $2}')
+        [[ $first -eq 1 ]] && first=0 || echo ","
+        printf '  {"ip":"%s","mac":"%s","hostname":"%s"}' "$ip" "$mac" "$hostname"
+    done
+    echo ""; echo "]"
+    exit 0
+fi
+
+printf "${BOLD}%-16s %-20s %s${RESET}\n" "IP" "MAC" "HOSTNAME"
+printf "${DIM}%s${RESET}\n" "$(printf '─%.0s' {1..55})"
+
+for ip in "${LIVE[@]}"; do
+    mac="${ARP_TABLE[$ip]:-}"
+    hostname=""
+    [[ $NO_RESOLVE -eq 0 ]] && \
+        hostname=$(getent hosts "$ip" 2>/dev/null | awk '{print $2}')
+
+    mac_str="${mac:-${DIM}(arp miss)${RESET}}"
+    host_str="${hostname:-}"
+    printf "${GREEN}%-16s${RESET} ${DIM}%-20s${RESET} ${CYAN}%s${RESET}\n" \
+           "$ip" "$mac_str" "$host_str"
+done
+
+echo -e "\n${DIM}${#LIVE[@]} live host(s) on ${SUBNET}${RESET}\n"

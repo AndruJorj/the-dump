@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# moodlog — log a single-word mood with a timestamp. Nothing more.
+
+LOG_FILE="${MOODLOG_FILE:-$HOME/.moodlog}"
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"; GREEN="\033[32m"
+CYAN="\033[36m"; YELLOW="\033[33m"; RED="\033[31m"
+
+usage() {
+    cat <<EOF
+moodlog — log a single-word mood with timestamp
+
+Usage:
+  moodlog <mood>       Log a mood (e.g.: moodlog focused)
+  moodlog              Show today's log
+  moodlog --all        Show full history
+  moodlog --last       Show the most recent entry
+  moodlog --stats      Show mood frequency summary
+  moodlog --clear      Delete the log file
+  moodlog -h|--help    This help
+
+Log file: $LOG_FILE
+EOF
+    exit 0
+}
+
+case "${1:-show}" in
+    -h|--help) usage ;;
+
+    --all)
+        [[ ! -f "$LOG_FILE" ]] && echo "(no entries yet)" && exit 0
+        echo -e "${BOLD}Full mood log:${RESET}\n"
+        while IFS='|' read -r ts mood; do
+            printf "  ${DIM}%s${RESET}  ${BOLD}%s${RESET}\n" "$ts" "$mood"
+        done < "$LOG_FILE"
+        ;;
+
+    --last)
+        [[ ! -f "$LOG_FILE" ]] && echo "(no entries yet)" && exit 0
+        IFS='|' read -r ts mood < <(tail -1 "$LOG_FILE")
+        echo -e "${DIM}$ts${RESET}  ${BOLD}${GREEN}$mood${RESET}"
+        ;;
+
+    --stats)
+        [[ ! -f "$LOG_FILE" ]] && echo "(no entries yet)" && exit 0
+        echo -e "${BOLD}Mood frequency:${RESET}\n"
+        cut -d'|' -f2 "$LOG_FILE" | sort | uniq -c | sort -rn | \
+        while read -r count mood; do
+            bar=$(printf '█%.0s' $(seq 1 $((count > 40 ? 40 : count))))
+            printf "  ${CYAN}%-15s${RESET} ${GREEN}%s${RESET} ${DIM}%d${RESET}\n" \
+                "$mood" "$bar" "$count"
+        done
+        echo ""
+        total=$(wc -l < "$LOG_FILE")
+        echo -e "  ${DIM}Total entries: $total${RESET}"
+        ;;
+
+    --clear)
+        read -rp "Delete $LOG_FILE? [y/N] " ans
+        [[ "$ans" =~ ^[Yy]$ ]] && rm -f "$LOG_FILE" && echo "Cleared." || echo "Aborted."
+        ;;
+
+    show)
+        [[ ! -f "$LOG_FILE" ]] && echo "(no entries yet)" && exit 0
+        today=$(date +%Y-%m-%d)
+        echo -e "${BOLD}Today's moods (${today}):${RESET}\n"
+        found=0
+        while IFS='|' read -r ts mood; do
+            [[ "$ts" == "$today"* ]] || continue
+            found=1
+            time_part="${ts#* }"
+            printf "  ${DIM}%s${RESET}  ${BOLD}%s${RESET}\n" "$time_part" "$mood"
+        done < "$LOG_FILE"
+        [[ $found -eq 0 ]] && echo "  (nothing logged today)"
+        ;;
+
+    *)
+        # Log the mood
+        mood="${1}"
+        # Sanitise: single word, lowercase, letters only
+        mood=$(echo "$mood" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z-_')
+        if [[ -z "$mood" ]]; then
+            echo "moodlog: mood must be a non-empty word (a-z, hyphens OK)." >&2
+            exit 1
+        fi
+        ts=$(date '+%Y-%m-%d %H:%M:%S')
+        echo "${ts}|${mood}" >> "$LOG_FILE"
+        echo -e "${GREEN}✔${RESET}  ${DIM}${ts}${RESET}  ${BOLD}${mood}${RESET}"
+        ;;
+esac

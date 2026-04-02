@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""hexlite — a clean, minimal hex+ASCII dump. No external deps."""
+import sys, os, argparse
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+CYAN="\033[36m"; GREEN="\033[32m"; YELLOW="\033[33m"
+RED="\033[31m"; BLUE="\033[34m"
+
+def colour_byte(b):
+    """Return coloured hex for a byte based on its class."""
+    if b == 0x00:              return f"{DIM}00{RESET}"
+    if b == 0xFF:              return f"{BOLD}ff{RESET}"
+    if 0x20 <= b <= 0x7E:     return f"{GREEN}{b:02x}{RESET}"   # printable ASCII
+    if b in (0x09, 0x0A, 0x0D): return f"{CYAN}{b:02x}{RESET}"  # whitespace
+    if b < 0x20 or b == 0x7F: return f"{RED}{b:02x}{RESET}"     # control chars
+    return f"{YELLOW}{b:02x}{RESET}"                             # high bytes
+
+def ascii_char(b):
+    if 0x20 <= b <= 0x7E: return f"{GREEN}{chr(b)}{RESET}"
+    if b in (0x09, 0x0A, 0x0D): return f"{CYAN}·{RESET}"
+    return f"{DIM}·{RESET}"
+
+def hexdump(data, offset_start=0, cols=16, show_colour=True):
+    lines = []
+    for row_start in range(0, len(data), cols):
+        chunk   = data[row_start:row_start + cols]
+        offset  = offset_start + row_start
+        hex_parts = []
+        asc_parts = []
+        for i, b in enumerate(chunk):
+            if i == cols // 2:
+                hex_parts.append(" ")  # mid-row gap
+            hex_parts.append(colour_byte(b) if show_colour else f"{b:02x}")
+            asc_parts.append(ascii_char(b) if show_colour else (chr(b) if 0x20<=b<=0x7E else "."))
+
+        # Pad last row
+        missing = cols - len(chunk)
+        hex_str = " ".join(hex_parts)
+        extra_spaces = missing * 3 + (1 if missing >= cols // 2 else 0)
+        hex_str += " " * extra_spaces
+
+        asc_str = "".join(asc_parts)
+        off_str = f"{offset:08x}"
+        if show_colour:
+            off_str = f"{BLUE}{off_str}{RESET}"
+
+        lines.append(f"{off_str}  {hex_str}  {DIM}│{RESET}{asc_str}{DIM}│{RESET}")
+    return "\n".join(lines)
+
+def main():
+    p = argparse.ArgumentParser(description="hexlite — clean hex+ASCII dump")
+    p.add_argument("file",             nargs="?",  default="-",  help="file (or - for stdin)")
+    p.add_argument("-n","--rows",      type=int,   default=None, help="number of rows to show")
+    p.add_argument("--offset","-o",    type=lambda x: int(x,0), default=0,
+                   help="start reading at this byte offset (hex ok: 0x1a4)")
+    p.add_argument("--cols","-c",      type=int,   default=16,   help="bytes per row (default 16)")
+    p.add_argument("--no-colour",      action="store_true",      help="plain output")
+    p.add_argument("--find","-f",      default=None,
+                   help="highlight a hex pattern (e.g. --find 'deadbeef')")
+    args = p.parse_args()
+
+    if args.file == "-":
+        data = sys.stdin.buffer.read()
+        fname = "stdin"
+    else:
+        try:
+            with open(args.file, "rb") as f:
+                f.seek(args.offset)
+                data = f.read()
+            fname = args.file
+        except FileNotFoundError:
+            print(f"hexlite: file not found: {args.file}", file=sys.stderr); sys.exit(1)
+        except PermissionError:
+            print(f"hexlite: permission denied: {args.file}", file=sys.stderr); sys.exit(1)
+
+    total_size = args.offset + len(data)
+    colour     = not args.no_colour and sys.stdout.isatty()
+
+    # Trim to requested rows
+    if args.rows:
+        data = data[:args.rows * args.cols]
+
+    print(f"\n{BOLD}hexlite{RESET}  {DIM}{fname}{RESET}  "
+          f"{CYAN}{total_size:,} bytes{RESET}  "
+          f"{DIM}offset={args.offset:#x}  cols={args.cols}{RESET}\n")
+
+    if not data:
+        print(f"  {DIM}(empty){RESET}"); return
+
+    print(hexdump(data, args.offset, args.cols, colour))
+
+    # Search
+    if args.find:
+        try:
+            needle = bytes.fromhex(args.find.replace(" ",""))
+        except ValueError:
+            print(f"\nhexlite: --find: invalid hex '{args.find}'", file=sys.stderr)
+        else:
+            hits = []
+            start = 0
+            while True:
+                pos = data.find(needle, start)
+                if pos < 0: break
+                hits.append(pos + args.offset)
+                start = pos + 1
+            if hits:
+                locs = ", ".join(f"{h:#010x}" for h in hits[:10])
+                extra = f" … (+{len(hits)-10} more)" if len(hits) > 10 else ""
+                print(f"\n{GREEN}Found {len(hits)} occurrence(s) of {args.find}: "
+                      f"{locs}{extra}{RESET}")
+            else:
+                print(f"\n{YELLOW}Pattern {args.find!r} not found.{RESET}")
+
+    shown = min(len(data), args.rows * args.cols if args.rows else len(data))
+    if shown < total_size - args.offset:
+        print(f"\n  {DIM}… {total_size - args.offset - shown:,} bytes not shown "
+              f"(use -n to show more){RESET}")
+    print()
+
+if __name__ == "__main__":
+    main()

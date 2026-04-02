@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""burncpu — intentionally consume CPU cycles for thermal/load testing."""
+import sys, os, time, threading, signal, argparse, multiprocessing
+
+RESET="\033[0m"; BOLD="\033[1m"; RED="\033[31m"; YELLOW="\033[33m"; GREEN="\033[32m"; DIM="\033[2m"
+
+def burn_worker(stop_event):
+    """Tight loop to max out one CPU core."""
+    while not stop_event.is_set():
+        _ = sum(i*i for i in range(10000))
+
+def cpu_usage_one():
+    """Read /proc/stat and return rough total CPU usage %."""
+    try:
+        with open("/proc/stat") as f:
+            line = f.readline()
+        vals = list(map(int, line.split()[1:]))
+        idle = vals[3]
+        total = sum(vals)
+        return idle, total
+    except Exception:
+        return 0, 1
+
+def fmt_bar(pct, width=30):
+    filled = int(width * pct / 100)
+    if pct > 85:   col = RED
+    elif pct > 60: col = YELLOW
+    else:          col = GREEN
+    return f"{col}{'█'*filled}{DIM}{'░'*(width-filled)}{RESET}"
+
+def main():
+    p = argparse.ArgumentParser(description="burncpu — controlled CPU load generator")
+    p.add_argument("--cores",    "-c", type=int, default=1,
+                   help="number of cores to saturate (default: 1, 0=all)")
+    p.add_argument("--duration", "-d", type=str, default=None,
+                   help="run for N seconds then stop (default: run until Ctrl-C)")
+    p.add_argument("--duty",     "-p", type=float, default=100.0,
+                   help="duty cycle %% 0-100 (default: 100)")
+    args = p.parse_args()
+
+    n_cores = args.cores
+    if n_cores <= 0:
+        n_cores = multiprocessing.cpu_count()
+
+    duration = None
+    if args.duration:
+        try: duration = float(args.duration)
+        except ValueError:
+            print("burncpu: --duration must be a number of seconds."); sys.exit(1)
+
+    duty = max(0.0, min(100.0, args.duty))
+
+    print(f"{BOLD}{RED}🔥 burncpu{RESET}  {n_cores} core(s)  "
+          f"duty={duty:.0f}%  "
+          f"{'duration=' + str(duration) + 's' if duration else 'until Ctrl-C'}")
+    print(f"{DIM}Press Ctrl-C to stop.{RESET}\n")
+
+    stop_events = []
+    threads     = []
+
+    def make_worker(stop_evt, duty_pct):
+        if duty_pct >= 100.0:
+            return threading.Thread(target=burn_worker, args=(stop_evt,), daemon=True)
+        else:
+            on_time  = duty_pct / 100.0 * 0.1
+            off_time = 0.1 - on_time
+            def duty_loop(se=stop_evt):
+                while not se.is_set():
+                    t0 = time.monotonic()
+                    while time.monotonic() - t0 < on_time:
+                        _ = 2**20
+                    time.sleep(off_time)
+            return threading.Thread(target=duty_loop, daemon=True)
+
+    for _ in range(n_cores):
+        ev = threading.Event()
+        t  = make_worker(ev, duty)
+        stop_events.append(ev)
+        threads.append(t)
+        t.start()
+
+    def stop_all(sig=None, frame=None):
+        for ev in stop_events:
+            ev.set()
+        print(f"\n\n{GREEN}✔  burncpu stopped.{RESET}")
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT,  stop_all)
+    signal.signal(signal.SIGTERM, stop_all)
+
+    t_start   = time.monotonic()
+    prev_idle, prev_total = cpu_usage_one()
+
+    while True:
+        time.sleep(1.0)
+        elapsed = time.monotonic() - t_start
+
+        # CPU usage delta
+        idle, total = cpu_usage_one()
+        d_idle  = idle  - prev_idle
+        d_total = total - prev_total
+        prev_idle, prev_total = idle, total
+        usage = max(0.0, min(100.0, 100.0 * (1 - d_idle / max(d_total, 1))))
+
+        bar = fmt_bar(usage)
+        mins, secs = divmod(int(elapsed), 60)
+        hrs,  mins = divmod(mins, 60)
+        elapsed_str = f"{hrs:02d}:{mins:02d}:{secs:02d}"
+
+        sys.stdout.write(f"\r{BOLD}CPU:{RESET} [{bar}] {usage:5.1f}%  "
+                         f"{DIM}elapsed {elapsed_str}  cores={n_cores}{RESET}   ")
+        sys.stdout.flush()
+
+        if duration and elapsed >= duration:
+            stop_all()
+
+if __name__ == "__main__":
+    main()

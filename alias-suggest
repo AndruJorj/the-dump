@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""alias-suggest — scan shell history for long repeated commands and propose aliases."""
+import sys, os, re, collections, argparse
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; CYAN="\033[36m"
+
+HISTORY_CANDIDATES = [
+    os.environ.get("HISTFILE", ""),
+    os.path.expanduser("~/.bash_history"),
+    os.path.expanduser("~/.zsh_history"),
+    os.path.expanduser("~/.sh_history"),
+]
+ZSH_META = re.compile(r'^: \d+:\d+;')
+
+SHELL_NOISE = re.compile(
+    r'^(ls|ll|la|cd|pwd|clear|exit|history|echo|cat|man|help|'
+    r'nano|vi|vim|top|htop|which|type|true|false|:|source|\.|'
+    r'bg|fg|jobs|wait|read)(\s|$)')
+
+def read_history(path):
+    cmds = []
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"): continue
+                if ZSH_META.match(line):
+                    line = ZSH_META.sub("", line).strip()
+                if line: cmds.append(line)
+    except (FileNotFoundError, PermissionError):
+        pass
+    return cmds
+
+def existing_aliases():
+    """Read defined aliases from ~/.bashrc, ~/.zshrc, ~/.bash_aliases."""
+    aliases = {}
+    for path in [os.path.expanduser(p) for p in
+                 ("~/.bashrc","~/.zshrc","~/.bash_aliases","~/.zsh_aliases")]:
+        try:
+            with open(path, errors="replace") as f:
+                for line in f:
+                    m = re.match(r"^\s*alias\s+([^=]+)='?\"?([^'\"]+)", line)
+                    if m: aliases[m.group(2).strip()] = m.group(1).strip()
+        except (FileNotFoundError, PermissionError):
+            pass
+    return aliases
+
+def suggest_name(cmd):
+    """Heuristically suggest a short alias name."""
+    tokens = cmd.split()
+    base   = os.path.basename(tokens[0])
+    # git subcommand
+    if base == "git" and len(tokens) > 1:
+        sub = tokens[1]
+        flags = [t.lstrip("-")[:2] for t in tokens[2:] if t.startswith("-")]
+        name  = f"g{sub[:2]}{''.join(flags[:2])}"
+        return re.sub(r'[^a-z0-9]', '', name)[:8]
+    # docker / kubectl / npm / cargo
+    if base in ("docker","kubectl","npm","cargo","terraform","ansible") and len(tokens) > 1:
+        sub  = tokens[1]
+        return re.sub(r'[^a-z0-9]', '', f"{base[0]}{sub[:4]}")[:6]
+    # Long path command
+    abbrev = "".join(w[0] for w in base.replace("-","_").split("_") if w)[:4]
+    return abbrev or base[:4]
+
+def main():
+    p = argparse.ArgumentParser(
+        description="alias-suggest — propose aliases for frequently typed long commands",
+        epilog="Examples:\n  alias-suggest\n  alias-suggest --min-length 40 --min-count 3\n  alias-suggest --apply >> ~/.bashrc")
+    p.add_argument("--min-length", "-l", type=int, default=25,
+                   help="minimum command length to consider (default 25)")
+    p.add_argument("--min-count",  "-n", type=int, default=3,
+                   help="minimum times typed to suggest (default 3)")
+    p.add_argument("--top",        "-t", type=int, default=20,
+                   help="show top N suggestions (default 20)")
+    p.add_argument("--apply",      action="store_true",
+                   help="print alias lines ready to append to shell config")
+    p.add_argument("--file",       default=None,
+                   help="explicit history file")
+    p.add_argument("--no-existing",action="store_true",
+                   help="suggest even if command is already aliased")
+    args = p.parse_args()
+
+    hist_file = args.file
+    if not hist_file:
+        for c in HISTORY_CANDIDATES:
+            if c and os.path.isfile(c):
+                hist_file = c; break
+    if not hist_file:
+        print("alias-suggest: no history file found.", file=sys.stderr); sys.exit(1)
+
+    raw = read_history(hist_file)
+    existing = {} if args.no_existing else existing_aliases()
+
+    counter = collections.Counter(
+        cmd for cmd in raw
+        if len(cmd) >= args.min_length
+        and not SHELL_NOISE.match(cmd)
+        and cmd not in existing
+    )
+
+    candidates = [(cmd, cnt) for cmd, cnt in counter.most_common()
+                  if cnt >= args.min_count][:args.top]
+
+    if not candidates:
+        print(f"{YELLOW}alias-suggest: no commands found meeting criteria "
+              f"(min-length={args.min_length}, min-count={args.min_count}).{RESET}")
+        return
+
+    if args.apply:
+        print("# alias-suggest — auto-generated aliases")
+        for cmd, cnt in candidates:
+            name = suggest_name(cmd)
+            print(f"alias {name}='{cmd}'  # typed {cnt}×")
+        return
+
+    print(f"\n{BOLD}alias-suggest{RESET}  {DIM}{hist_file}  "
+          f"{len(candidates)} suggestions{RESET}\n")
+    print(f"  {BOLD}{'COUNT':>5}  SUGGESTED       COMMAND{RESET}")
+    print(f"  {DIM}{'─'*5}  {'─'*14}  {'─'*40}{RESET}")
+
+    for cmd, cnt in candidates:
+        name = suggest_name(cmd)
+        cmd_display = cmd[:60] + ("…" if len(cmd) > 60 else "")
+        print(f"  {YELLOW}{cnt:>5}×{RESET}  "
+              f"{GREEN}{BOLD}{name:<14}{RESET}  "
+              f"{DIM}{cmd_display}{RESET}")
+
+    print(f"\n  {DIM}Run with --apply to print alias lines.{RESET}\n")
+
+if __name__ == "__main__":
+    main()

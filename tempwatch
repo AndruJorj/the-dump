@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# tempwatch — monitor CPU/GPU temperatures; alert when thresholds are exceeded.
+# Reads from /sys/class/hwmon (no 'sensors' binary required).
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"; CYAN="\033[36m"
+
+WARN_C="${TEMPWATCH_WARN:-75}"
+CRIT_C="${TEMPWATCH_CRIT:-90}"
+INTERVAL="${TEMPWATCH_INTERVAL:-2}"
+
+usage() {
+    cat <<EOF
+tempwatch — monitor CPU/GPU temperatures
+
+Usage:
+  tempwatch                     Print all sensor temps once
+  tempwatch --watch             Monitor continuously
+  tempwatch --warn 80 --critical 95
+
+Options:
+  --warn N       Warning threshold °C (default: $WARN_C)
+  --critical N   Critical threshold °C (default: $CRIT_C)
+  --interval N   Refresh interval for --watch (default: $INTERVAL s)
+  --watch,-w     Keep running; alert on threshold crossings
+  --once         Check once, exit 1 if any critical temp found
+  --json         Output as JSON
+  --no-notify    Skip desktop notifications
+  -h, --help     This help
+
+Environment: TEMPWATCH_WARN, TEMPWATCH_CRIT, TEMPWATCH_INTERVAL
+EOF
+    exit 0
+}
+
+WATCH=0; ONCE=0; JSON=0; NO_NOTIFY=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --warn)       WARN_C="$2";    shift 2 ;;
+        --critical)   CRIT_C="$2";    shift 2 ;;
+        --interval)   INTERVAL="$2";  shift 2 ;;
+        --watch|-w)   WATCH=1;        shift ;;
+        --once)       ONCE=1;         shift ;;
+        --json)       JSON=1;         shift ;;
+        --no-notify)  NO_NOTIFY=1;    shift ;;
+        -h|--help)    usage ;;
+        *) echo "tempwatch: unknown option '$1'" >&2; exit 1 ;;
+    esac
+done
+
+# ── Read temperatures from hwmon ──────────────────────────────────────────────
+read_temps() {
+    for hwmon in /sys/class/hwmon/hwmon*; do
+        [[ -d "$hwmon" ]] || continue
+        name=$(cat "$hwmon/name" 2>/dev/null || echo "unknown")
+        for input in "$hwmon"/temp*_input; do
+            [[ -f "$input" ]] || continue
+            raw=$(cat "$input" 2>/dev/null) || continue
+            temp_c=$(( raw / 1000 ))
+            [[ $temp_c -lt 1 || $temp_c -gt 150 ]] && continue
+            # Get label if available
+            base="${input%_input}"
+            label=$(cat "${base}_label" 2>/dev/null || \
+                    echo "$(basename $base)")
+            echo "${name}|${label}|${temp_c}"
+        done
+    done
+    # Also try coretemp via lm-sensors if available
+    if command -v sensors &>/dev/null; then
+        sensors -j 2>/dev/null | python3 -c "
+import json, sys
+try:
+    d=json.load(sys.stdin)
+    for chip, data in d.items():
+        for key, val in data.items():
+            if isinstance(val,dict):
+                for subk, subv in val.items():
+                    if 'input' in subk and isinstance(subv,(int,float)):
+                        t=int(subv)
+                        if 1<t<150:
+                            print(f'{chip}|{key}|{t}')
+except: pass
+" 2>/dev/null
+    fi
+}
+
+bar_temp() {
+    local t="$1" max=100 width=16
+    local filled=$(( t * width / max ))
+    local col="$GREEN"
+    [[ $t -ge $WARN_C ]] && col="$YELLOW"
+    [[ $t -ge $CRIT_C ]] && col="$RED"
+    printf "%s%s%s%s" "$col" "$(printf '█%.0s' $(seq 1 $filled))" \
+           "${DIM}" "$(printf '░%.0s' $(seq 1 $((width-filled))))"
+    printf "%s" "$RESET"
+}
+
+notify_temp() {
+    [[ $NO_NOTIFY -eq 1 ]] && return
+    command -v notify-send &>/dev/null || return
+    notify-send --urgency="$2" "tempwatch" "$1" 2>/dev/null
+}
+
+# ── JSON mode ─────────────────────────────────────────────────────────────────
+if [[ $JSON -eq 1 ]]; then
+    echo "["
+    first=1
+    while IFS='|' read -r chip label temp; do
+        [[ $first -eq 0 ]] && echo ","
+        printf '  {"chip":"%s","label":"%s","celsius":%s}' "$chip" "$label" "$temp"
+        first=0
+    done < <(read_temps | sort -u)
+    echo ""; echo "]"; exit 0
+fi
+
+check_once() {
+    local crit_found=0
+    local -A seen
+
+    printf "  %-16s %-20s %5s  %s\n" "CHIP" "SENSOR" "°C" "BAR"
+    printf "  %s\n" "$(printf '─%.0s' {1..55})"
+
+    while IFS='|' read -r chip label temp; do
+        key="${chip}|${label}"
+        [[ -v seen["$key"] ]] && continue
+        seen["$key"]=1
+
+        local col="$GREEN"
+        [[ $temp -ge $WARN_C ]] && col="$YELLOW"
+        [[ $temp -ge $CRIT_C ]] && { col="$RED"; crit_found=1; }
+
+        printf "  ${DIM}%-16s %-20s${RESET} ${col}%3d°C${RESET}  %s\n" \
+               "${chip:0:16}" "${label:0:20}" "$temp" "$(bar_temp $temp)"
+
+        [[ $temp -ge $CRIT_C ]] && \
+            notify_temp "${chip}/${label}: ${temp}°C (CRITICAL)" "critical"
+        [[ $temp -ge $WARN_C && $temp -lt $CRIT_C ]] && \
+            notify_temp "${chip}/${label}: ${temp}°C (warning)" "normal"
+    done < <(read_temps | sort -u)
+
+    return $crit_found
+}
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+if [[ $WATCH -eq 0 && $ONCE -eq 0 ]]; then
+    echo ""
+    check_once
+    echo ""
+    exit 0
+fi
+
+if [[ $ONCE -eq 1 ]]; then
+    echo ""
+    check_once
+    rc=$?
+    echo ""
+    exit $rc
+fi
+
+# Watch mode
+echo -e "${BOLD}tempwatch${RESET}  ${DIM}warn=${WARN_C}°C  critical=${CRIT_C}°C  interval=${INTERVAL}s  Ctrl-C to stop${RESET}\n"
+lines=0
+trap 'echo; exit 0' INT
+
+while true; do
+    [[ $lines -gt 0 ]] && printf "\033[%dA\033[J" "$lines"
+    ts=$(date '+%H:%M:%S')
+    printf "  ${DIM}%s${RESET}\n" "$ts"
+    check_once
+    echo ""
+    lines=$(( $(read_temps | sort -u | wc -l) + 4 ))
+    sleep "$INTERVAL"
+done

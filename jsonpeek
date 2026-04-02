@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""jsonpeek — inspect JSON files at a glance without jq."""
+import json, sys, os
+
+RESET  = "\033[0m"
+BOLD   = "\033[1m"
+CYAN   = "\033[36m"
+YELLOW = "\033[33m"
+GREEN  = "\033[32m"
+BLUE   = "\033[34m"
+DIM    = "\033[2m"
+
+def type_label(v):
+    if isinstance(v, dict):   return f"{CYAN}{{…}} {len(v)} key{'s' if len(v)!=1 else ''}{RESET}"
+    if isinstance(v, list):   return f"{YELLOW}[…] {len(v)} item{'s' if len(v)!=1 else ''}{RESET}"
+    if isinstance(v, str):    return f'{GREEN}"{v[:60]}{"…" if len(v)>60 else ""}"{RESET}'
+    if isinstance(v, bool):   return f"{BLUE}{str(v).lower()}{RESET}"
+    if v is None:             return f"{DIM}null{RESET}"
+    return f"{BOLD}{v}{RESET}"
+
+def peek(obj, depth=0, max_depth=2, prefix=""):
+    indent = "  " * depth
+    if isinstance(obj, dict):
+        for i, (k, v) in enumerate(obj.items()):
+            connector = "└─" if i == len(obj) - 1 else "├─"
+            print(f"{indent}{connector} {BOLD}{k}{RESET}: {type_label(v)}")
+            if depth < max_depth - 1 and isinstance(v, (dict, list)) and len(v) > 0:
+                peek(v, depth + 1, max_depth)
+    elif isinstance(obj, list):
+        shown = min(len(obj), 5)
+        for i in range(shown):
+            connector = "└─" if i == shown - 1 and shown == len(obj) else "├─"
+            print(f"{indent}{connector} [{i}]: {type_label(obj[i])}")
+            if depth < max_depth - 1 and isinstance(obj[i], (dict, list)):
+                peek(obj[i], depth + 1, max_depth)
+        if len(obj) > shown:
+            print(f"{indent}  {DIM}… and {len(obj)-shown} more{RESET}")
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print("Usage: jsonpeek <file.json> [depth]")
+        print("       jsonpeek -  (read from stdin)")
+        print("  depth: how many levels to expand (default 2)")
+        sys.exit(0 if "--help" in sys.argv else 1)
+
+    path   = sys.argv[1]
+    depth  = int(sys.argv[2]) if len(sys.argv) > 2 else 2
+
+    try:
+        src = sys.stdin if path == "-" else open(path)
+        data = json.load(src)
+        if path != "-":
+            src.close()
+    except FileNotFoundError:
+        print(f"jsonpeek: file not found: {path}", file=sys.stderr); sys.exit(1)
+    except json.JSONDecodeError as e:
+        print(f"jsonpeek: invalid JSON — {e}", file=sys.stderr); sys.exit(1)
+
+    size = os.path.getsize(path) if path != "-" else "?"
+    root_type = type(data).__name__
+    print(f"{BOLD}jsonpeek{RESET} {DIM}{path}{RESET}  "
+          f"({root_type}, {size} bytes)\n")
+    peek(data, max_depth=depth)
+    print()
+
+if __name__ == "__main__":
+    main()

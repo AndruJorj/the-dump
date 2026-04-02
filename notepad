@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# notepad — append timestamped notes; search, view, and tail them.
+
+NOTE_FILE="${NOTEPAD_FILE:-$HOME/.notes.txt}"
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; CYAN="\033[36m"; RED="\033[31m"
+
+usage() {
+    cat <<EOF
+notepad — timestamped plain-text notes
+
+Usage:
+  notepad 'your note here'         Append a new note
+  notepad                          Show today's notes
+  notepad --today                  Show today's notes
+  notepad --last N                 Show last N notes (default 10)
+  notepad --all                    Show all notes
+  notepad --search TERM            Full-text search (supports regex)
+  notepad --date 2025-01-15        Show notes from a specific date
+  notepad --edit                   Open notes file in \$EDITOR
+  notepad --file PATH              Use a different notes file
+  notepad --count                  Print total note count
+  -h, --help                       This help
+
+Notes file: $NOTE_FILE
+Set NOTEPAD_FILE to change location.
+
+Examples:
+  notepad 'fixed the nginx redirect loop'
+  notepad --search 'nginx'
+  notepad --last 5
+  notepad --date 2025-06-01
+EOF
+    exit 0
+}
+
+CMD="add"; ARG=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --today)      CMD="today";          shift ;;
+        --all)        CMD="all";            shift ;;
+        --search)     CMD="search"; ARG="$2"; shift 2 ;;
+        --last)       CMD="last";   ARG="${2:-10}"; shift 2 ;;
+        --date)       CMD="date";   ARG="$2"; shift 2 ;;
+        --edit)       CMD="edit";           shift ;;
+        --count)      CMD="count";          shift ;;
+        --file)       NOTE_FILE="$2";       shift 2 ;;
+        -h|--help)    usage ;;
+        --)           shift; CMD="add"; ARG="$*"; break ;;
+        -*)           echo "notepad: unknown option '$1'. Try --help." >&2; exit 1 ;;
+        *)
+            if [[ $CMD == "add" ]]; then
+                ARG="${ARG:+$ARG }$1"
+            fi
+            shift ;;
+    esac
+done
+
+# No note text and no subcommand → show today
+[[ $CMD == "add" && -z "$ARG" ]] && CMD="today"
+
+format_note() {
+    local line="$1"
+    local ts="${line%%] *}"
+    ts="${ts#[}"
+    local msg="${line#*] }"
+    printf "  ${DIM}%s${RESET}  %s\n" "$ts" "$msg"
+}
+
+count_lines() {
+    [[ -f "$NOTE_FILE" ]] && wc -l < "$NOTE_FILE" || echo 0
+}
+
+case "$CMD" in
+    add)
+        ts=$(date '+%Y-%m-%d %H:%M:%S')
+        echo "[${ts}] ${ARG}" >> "$NOTE_FILE"
+        echo -e "${GREEN}✔${RESET}  ${DIM}${ts}${RESET}  ${ARG}"
+        ;;
+
+    today)
+        [[ ! -f "$NOTE_FILE" ]] && echo -e "${DIM}(no notes yet)${RESET}" && exit 0
+        today=$(date '+%Y-%m-%d')
+        echo -e "\n${BOLD}Today${RESET}  ${DIM}(${today})${RESET}\n"
+        found=0
+        while IFS= read -r line; do
+            [[ "$line" == "[$today"* ]] || continue
+            format_note "$line"; found=1
+        done < "$NOTE_FILE"
+        [[ $found -eq 0 ]] && echo -e "  ${DIM}(no notes today)${RESET}"
+        echo ""
+        ;;
+
+    last)
+        [[ ! -f "$NOTE_FILE" ]] && echo -e "${DIM}(no notes yet)${RESET}" && exit 0
+        n="${ARG:-10}"
+        echo -e "\n${BOLD}Last ${n} notes${RESET}\n"
+        tail -n "$n" "$NOTE_FILE" | while IFS= read -r line; do
+            format_note "$line"
+        done
+        echo ""
+        ;;
+
+    all)
+        [[ ! -f "$NOTE_FILE" ]] && echo -e "${DIM}(no notes yet)${RESET}" && exit 0
+        total=$(count_lines)
+        echo -e "\n${BOLD}All notes${RESET}  ${DIM}(${total} total)${RESET}\n"
+        prev_date=""
+        while IFS= read -r line; do
+            date_part="${line:1:10}"
+            if [[ "$date_part" != "$prev_date" ]]; then
+                [[ -n "$prev_date" ]] && echo ""
+                echo -e "  ${CYAN}${BOLD}${date_part}${RESET}"
+                prev_date="$date_part"
+            fi
+            format_note "$line"
+        done < "$NOTE_FILE"
+        echo ""
+        ;;
+
+    search)
+        [[ ! -f "$NOTE_FILE" ]] && echo -e "${DIM}(no notes yet)${RESET}" && exit 0
+        echo -e "\n${BOLD}Search:${RESET} ${CYAN}${ARG}${RESET}\n"
+        found=0
+        while IFS= read -r line; do
+            echo "$line" | grep -qiE "$ARG" 2>/dev/null || continue
+            format_note "$line"; found=1
+        done < "$NOTE_FILE"
+        [[ $found -eq 0 ]] && echo -e "  ${YELLOW}(no matches)${RESET}"
+        echo ""
+        ;;
+
+    date)
+        [[ ! -f "$NOTE_FILE" ]] && echo -e "${DIM}(no notes yet)${RESET}" && exit 0
+        echo -e "\n${BOLD}Notes on ${ARG}${RESET}\n"
+        found=0
+        while IFS= read -r line; do
+            [[ "$line" == "[$ARG"* ]] || continue
+            format_note "$line"; found=1
+        done < "$NOTE_FILE"
+        [[ $found -eq 0 ]] && echo -e "  ${DIM}(no notes on ${ARG})${RESET}"
+        echo ""
+        ;;
+
+    edit)
+        editor="${EDITOR:-${VISUAL:-nano}}"
+        exec "$editor" "$NOTE_FILE"
+        ;;
+
+    count)
+        count_lines
+        ;;
+esac

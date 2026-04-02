@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""archive-peek — list contents of archives without extracting. Zero deps."""
+import sys, os, zipfile, tarfile, gzip, bz2, lzma, argparse, fnmatch, time
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+CYAN="\033[36m"; GREEN="\033[32m"; YELLOW="\033[33m"; BLUE="\033[34m"
+
+def human(n):
+    if n is None: return "    ?"
+    for u in ("B","K","M","G"):
+        if n < 1024: return f"{n:6.0f}{u}" if u=="B" else f"{n:5.1f}{u}"
+        n /= 1024
+    return f"{n:5.1f}G"
+
+def fmt_time(ts):
+    if ts is None: return "          ?"
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+def colour_name(name):
+    ext = os.path.splitext(name)[1].lower()
+    if name.endswith("/"): return f"{BLUE}{BOLD}{name}{RESET}"
+    if ext in (".py",".sh",".rb",".go",".rs",".c",".js",".ts"): return f"{GREEN}{name}{RESET}"
+    if ext in (".md",".txt",".rst"):                              return name
+    if ext in (".gz",".bz2",".xz",".zip",".tar"):               return f"{YELLOW}{name}{RESET}"
+    return name
+
+def list_zip(path, pattern=None, sort_by="name"):
+    entries = []
+    with zipfile.ZipFile(path) as zf:
+        for info in zf.infolist():
+            name = info.filename
+            if pattern and not fnmatch.fnmatch(name, pattern): continue
+            size = info.file_size
+            compressed = info.compress_size
+            ts   = None
+            if info.date_time and info.date_time[0] > 1980:
+                ts = time.mktime(info.date_time + (0,0,-1))
+            entries.append({"name":name,"size":size,"compressed":compressed,"ts":ts})
+    return entries
+
+def list_tar(path, pattern=None):
+    entries = []
+    try:
+        with tarfile.open(path) as tf:
+            for member in tf.getmembers():
+                name = member.name + ("/" if member.isdir() else "")
+                if pattern and not fnmatch.fnmatch(name.rstrip("/"), pattern): continue
+                entries.append({"name":name,"size":member.size,"compressed":None,"ts":member.mtime})
+    except tarfile.TarError as e:
+        print(f"archive-peek: tar error: {e}", file=sys.stderr); sys.exit(1)
+    return entries
+
+def detect_format(path):
+    ext = path.lower()
+    if ext.endswith(".zip"):                           return "zip"
+    if ext.endswith((".tar.gz",".tgz")):               return "tgz"
+    if ext.endswith((".tar.bz2",".tbz2",".tbz")):      return "tbz"
+    if ext.endswith((".tar.xz",".txz")):               return "txz"
+    if ext.endswith(".tar"):                           return "tar"
+    if ext.endswith(".gz"):                            return "gz"
+    # Try magic bytes
+    try:
+        with open(path,"rb") as f:
+            sig = f.read(6)
+        if sig[:2] == b"PK":    return "zip"
+        if sig[:3] == b"\x1f\x8b\x08": return "tgz"
+        if sig[:3] == b"BZh":   return "tbz"
+        if sig[:6] == b"\xfd7zXZ\x00": return "txz"
+        if sig[:5] == b"ustar" or sig[:2] == b"\x1f\x9d": return "tar"
+    except OSError: pass
+    return None
+
+def main():
+    p = argparse.ArgumentParser(
+        description="archive-peek — list archive contents without extracting",
+        epilog="Examples:\n  archive-peek release.tar.gz\n  archive-peek backup.zip --sort size\n  archive-peek data.tar.bz2 --grep '*.json'\n  archive-peek --count archive.zip")
+    p.add_argument("archive",           help="archive file to inspect")
+    p.add_argument("--grep","-g",       default=None,  help="show only entries matching glob pattern")
+    p.add_argument("--sort","-s",       default="name",
+                   choices=["name","size","time"], help="sort order (default: name)")
+    p.add_argument("--reverse","-r",    action="store_true")
+    p.add_argument("--dirs-only",       action="store_true", help="show only directories")
+    p.add_argument("--files-only",      action="store_true", help="show only files")
+    p.add_argument("--count",           action="store_true", help="print only a count")
+    p.add_argument("--total-size","-t", action="store_true", help="print total uncompressed size")
+    p.add_argument("--no-colour",       action="store_true")
+    args = p.parse_args()
+
+    path = args.archive
+    if not os.path.exists(path):
+        print(f"archive-peek: not found: {path}", file=sys.stderr); sys.exit(1)
+
+    fmt = detect_format(path)
+    if not fmt:
+        print(f"archive-peek: unrecognised format: {path}", file=sys.stderr); sys.exit(1)
+
+    if fmt == "zip":
+        entries = list_zip(path, args.grep)
+        fmt_label = "ZIP"
+    else:
+        entries = list_tar(path, args.grep)
+        fmt_label = fmt.upper()
+
+    if args.dirs_only:
+        entries = [e for e in entries if e["name"].endswith("/")]
+    if args.files_only:
+        entries = [e for e in entries if not e["name"].endswith("/")]
+
+    if args.count:
+        print(len(entries)); return
+
+    # Sort
+    sort_key = {"name": lambda e: e["name"].lower(),
+                "size": lambda e: e["size"] or 0,
+                "time": lambda e: e["ts"] or 0}[args.sort]
+    entries.sort(key=sort_key, reverse=args.reverse)
+
+    arc_size = os.path.getsize(path)
+    print(f"\n{BOLD}archive-peek{RESET}  {DIM}{path}{RESET}  "
+          f"({fmt_label}, {human(arc_size).strip()})\n")
+    print(f"{BOLD}{'SIZE':>8}  {'DATE':11}  NAME{RESET}")
+    print(f"{DIM}{'─'*8}  {'─'*11}  {'─'*40}{RESET}")
+
+    for e in entries:
+        name    = e["name"]
+        size_s  = human(e["size"]).strip()
+        time_s  = fmt_time(e["ts"])
+        name_c  = name if args.no_colour else colour_name(name)
+        print(f"{DIM}{size_s:>8}{RESET}  {DIM}{time_s}{RESET}  {name_c}")
+
+    total = sum(e["size"] for e in entries if e["size"])
+    print(f"\n{DIM}{len(entries)} entries  {human(total).strip()} uncompressed{RESET}\n")
+
+if __name__ == "__main__":
+    main()

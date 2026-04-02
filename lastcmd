@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# lastcmd — print the last meaningful shell command from history,
+#            skipping trivial noise commands.
+
+NOISE="^(ls|ll|la|l|cd|pwd|clear|cls|exit|history|bg|fg|jobs|which|type|echo|man|help|top|htop|w|who|whoami|date|cal|uptime|df|du|free|ps|env|printenv|set|unset|export|source|\.|\:)(\s.*)?$"
+
+HISTFILE_CANDIDATES=(
+    "$HISTFILE"
+    "$HOME/.bash_history"
+    "$HOME/.zsh_history"
+    "$HOME/.sh_history"
+    "$HOME/.history"
+)
+
+histfile=""
+for f in "${HISTFILE_CANDIDATES[@]}"; do
+    [[ -f "$f" ]] && histfile="$f" && break
+done
+
+if [[ -z "$histfile" ]]; then
+    echo "lastcmd: no history file found." >&2
+    exit 1
+fi
+
+# zsh stores entries as ": timestamp:elapsed;command" — strip that prefix
+strip_zsh() {
+    sed 's/^: [0-9]*:[0-9]*;//'
+}
+
+count=0
+target="${1:-1}"   # pass a number to get the Nth last meaningful command
+
+while IFS= read -r line; do
+    cmd=$(echo "$line" | strip_zsh | sed 's/^[[:space:]]*//')
+    [[ -z "$cmd" ]] && continue
+    [[ "$cmd" =~ $NOISE ]] && continue
+    count=$((count + 1))
+    [[ $count -eq $target ]] && echo "$cmd" && exit 0
+done < <(tac "$histfile" 2>/dev/null)
+
+echo "lastcmd: no meaningful command found in history." >&2
+exit 1

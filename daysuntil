@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""daysuntil — count days until (or since) a date. Zero deps beyond stdlib."""
+import sys, re, datetime, argparse
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; YELLOW="\033[33m"; CYAN="\033[36m"
+
+FORMATS = [
+    "%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y",
+    "%d %b %Y", "%d %B %Y", "%b %d %Y", "%B %d %Y",
+    "%d %b %y", "%b %d, %Y", "%Y%m%d",
+]
+
+WEEKDAYS = {
+    "monday":0,"tuesday":1,"wednesday":2,"thursday":3,
+    "friday":4,"saturday":5,"sunday":6,
+    "mon":0,"tue":1,"wed":2,"thu":3,"fri":4,"sat":5,"sun":6,
+}
+
+MONTHS = {
+    "january":1,"february":2,"march":3,"april":4,"may":5,"june":6,
+    "july":7,"august":8,"september":9,"october":10,"november":11,"december":12,
+    "jan":1,"feb":2,"mar":3,"apr":4,"jun":6,"jul":7,"aug":8,
+    "sep":9,"oct":10,"nov":11,"dec":12,
+}
+
+def parse_date(s):
+    s    = s.strip()
+    sl   = s.lower().replace(",","").replace("  "," ")
+    today = datetime.date.today()
+
+    # "today" / "now"
+    if sl in ("today", "now"):
+        return today
+
+    # "tomorrow" / "yesterday"
+    if sl == "tomorrow":
+        return today + datetime.timedelta(days=1)
+    if sl == "yesterday":
+        return today - datetime.timedelta(days=1)
+
+    # "next friday" / "last monday"
+    m = re.match(r'^(next|last|this)\s+(\w+)$', sl)
+    if m:
+        direction, dayname = m.groups()
+        if dayname in WEEKDAYS:
+            target_wd = WEEKDAYS[dayname]
+            today_wd  = today.weekday()
+            delta     = (target_wd - today_wd) % 7
+            if direction == "last":
+                delta = delta - 7 if delta != 0 else -7
+            elif direction == "next":
+                delta = delta if delta != 0 else 7
+            return today + datetime.timedelta(days=delta)
+
+    # "in N days/weeks/months/years"
+    m = re.match(r'^in\s+(\d+)\s+(day|week|month|year)s?$', sl)
+    if m:
+        n, unit = int(m.group(1)), m.group(2)
+        if unit == "day":   return today + datetime.timedelta(days=n)
+        if unit == "week":  return today + datetime.timedelta(weeks=n)
+        if unit == "month":
+            m2 = today.month + n
+            y = today.year + (m2-1)//12; mo = (m2-1)%12+1
+            return today.replace(year=y, month=mo)
+        if unit == "year":
+            return today.replace(year=today.year+n)
+
+    # "N days ago"
+    m = re.match(r'^(\d+)\s+(day|week|month|year)s?\s+ago$', sl)
+    if m:
+        n, unit = int(m.group(1)), m.group(2)
+        if unit == "day":  return today - datetime.timedelta(days=n)
+        if unit == "week": return today - datetime.timedelta(weeks=n)
+        if unit == "month":
+            m2 = today.month - n
+            y = today.year + (m2-1)//12; mo = (m2-1)%12+1
+            return today.replace(year=y, month=mo)
+        if unit == "year": return today.replace(year=today.year-n)
+
+    # "christmas", "new year", "halloween" shortcuts
+    shortcuts = {
+        "christmas":       (12, 25),
+        "christmas day":   (12, 25),
+        "new year":        (1, 1),
+        "new year's day":  (1, 1),
+        "halloween":       (10, 31),
+        "valentine's day": (2, 14),
+        "valentines day":  (2, 14),
+        "thanksgiving":    None,   # complex — skip
+    }
+    if sl in shortcuts and shortcuts[sl]:
+        mo, dy = shortcuts[sl]
+        d = today.replace(month=mo, day=dy)
+        if d < today: d = d.replace(year=d.year+1)
+        return d
+
+    # Try standard date formats
+    for fmt in FORMATS:
+        try:
+            return datetime.datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+
+    # "25 Dec" / "Dec 25" with implied year
+    m = re.match(r'^(\d{1,2})\s+(\w+)$', sl)
+    if not m: m = re.match(r'^(\w+)\s+(\d{1,2})$', sl)
+    if m:
+        for a, b in [(m.group(1), m.group(2)), (m.group(2), m.group(1))]:
+            if a.isdigit() and b.lower() in MONTHS:
+                day = int(a); mo = MONTHS[b.lower()]
+                d = today.replace(month=mo, day=day)
+                if d < today: d = d.replace(year=d.year+1)
+                return d
+
+    raise ValueError(f"Cannot parse date: {s!r}")
+
+def fmt_duration(days):
+    """Turn N days into a human string like '2 weeks, 3 days'."""
+    if days == 0: return "today"
+    abs_d = abs(days)
+    parts = []
+    if abs_d >= 365:
+        y = abs_d // 365; rem = abs_d % 365
+        parts.append(f"{y} year{'s' if y!=1 else ''}")
+        abs_d = rem
+    if abs_d >= 30:
+        mo = abs_d // 30; abs_d %= 30
+        parts.append(f"{mo} month{'s' if mo!=1 else ''}")
+    if abs_d >= 7:
+        w = abs_d // 7; abs_d %= 7
+        parts.append(f"{w} week{'s' if w!=1 else ''}")
+    if abs_d > 0:
+        parts.append(f"{abs_d} day{'s' if abs_d!=1 else ''}")
+    return ", ".join(parts)
+
+def main():
+    p = argparse.ArgumentParser(
+        description="daysuntil — count days to/from a date",
+        epilog="""Examples:
+  daysuntil 2025-12-25
+  daysuntil 'next friday'
+  daysuntil 'in 3 weeks'
+  daysuntil christmas
+  daysuntil 2024-01-01    # shows days elapsed
+""")
+    p.add_argument("date",  nargs="+", help="target date (many formats accepted)")
+    p.add_argument("--format","-f", default=None, help="output format: short|json|days")
+    args = p.parse_args()
+
+    date_str = " ".join(args.date)
+    today    = datetime.date.today()
+
+    try:
+        target = parse_date(date_str)
+    except ValueError as e:
+        print(f"daysuntil: {e}", file=sys.stderr); sys.exit(1)
+
+    diff  = (target - today).days
+    human = fmt_duration(diff)
+
+    if args.format == "days":
+        print(diff); return
+
+    if args.format == "json":
+        import json
+        print(json.dumps({
+            "input": date_str, "target": str(target),
+            "today": str(today), "days": diff, "human": human
+        })); return
+
+    if args.format == "short":
+        print(f"{diff:+d}d  {target}")
+        return
+
+    print()
+    if diff == 0:
+        col = GREEN; direction = "is today"
+    elif diff > 0:
+        col = CYAN;  direction = f"in {BOLD}{human}{RESET}{col}"
+    else:
+        col = DIM;   direction = f"{BOLD}{human}{RESET}{DIM} ago"
+
+    print(f"  {col}{target.strftime('%A, %d %B %Y')}{RESET}")
+    print(f"  {col}{direction}{RESET}  {DIM}({abs(diff)} day(s)){RESET}")
+
+    # Progress bar for current year if target is this year
+    if target.year == today.year:
+        year_start = datetime.date(today.year, 1, 1)
+        year_end   = datetime.date(today.year, 12, 31)
+        year_total = (year_end - year_start).days
+        year_done  = (today - year_start).days
+        year_pct   = year_done / year_total * 100
+        bar_w = 30
+        filled = int(bar_w * year_done / year_total)
+        # Mark target on bar
+        target_pos = int(bar_w * (target - year_start).days / year_total)
+        bar = list("░" * bar_w)
+        for i in range(filled): bar[i] = "█"
+        if 0 <= target_pos < bar_w:
+            bar[target_pos] = "▲"
+        print(f"\n  {DIM}{''.join(bar)}  {year_pct:.0f}% through {today.year}{RESET}")
+    print()
+
+if __name__ == "__main__":
+    main()

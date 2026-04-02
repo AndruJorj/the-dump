@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""typetest — quick terminal typing speed test. Zero deps."""
+import sys, time, random, os, argparse, shutil, re
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; YELLOW="\033[33m"; CYAN="\033[36m"
+
+BUILT_IN = [
+    "the quick brown fox jumps over the lazy dog",
+    "pack my box with five dozen liquor jugs",
+    "how vexingly quick daft zebras jump",
+    "the five boxing wizards jump quickly",
+    "sphinx of black quartz judge my vow",
+    "programming is the art of telling another human what one wants the computer to do",
+    "any fool can write code that a computer can understand good programmers write code that humans can understand",
+    "simplicity is the soul of efficiency",
+    "make it work make it right make it fast",
+    "the best code is no code at all",
+    "talk is cheap show me the code",
+    "first do it then do it right then do it fast",
+    "premature optimization is the root of all evil",
+    "debugging is twice as hard as writing the code in the first place",
+    "walking on water and developing software from a specification are easy if both are frozen",
+    "always code as if the guy who ends up maintaining your code will be a violent psychopath who knows where you live",
+    "good software is invisible",
+    "a ship in port is safe but that is not what ships are for",
+    "the function of good software is to make the complex appear to be simple",
+    "one of the best programming skills you can have is knowing when to walk away for a while",
+    "every great developer you know got there by solving problems they were unqualified to solve",
+    "the most disastrous thing that you can ever learn is your first programming language",
+    "software is like entropy it is difficult to grasp weightless and obeys the second law of thermodynamics",
+    "measuring programming progress by lines of code is like measuring aircraft building progress by weight",
+    "inside every large program is a small program struggling to get out",
+]
+
+def colour_diff(typed, target):
+    """Return coloured version showing correct/incorrect chars."""
+    out = []
+    for i, ch in enumerate(typed):
+        if i >= len(target):
+            out.append(f"{RED}{ch}{RESET}")
+        elif ch == target[i]:
+            out.append(f"{GREEN}{ch}{RESET}")
+        else:
+            out.append(f"{RED}{ch}{RESET}")
+    return "".join(out)
+
+def main():
+    p = argparse.ArgumentParser(description="typetest — terminal typing speed test")
+    p.add_argument("--words",  "-w", type=int, default=None,
+                   help="approximate word count (overrides --file sentence selection)")
+    p.add_argument("--file",   "-f", default=None,
+                   help="file to pick random sentences from")
+    p.add_argument("--rounds", "-n", type=int, default=1,
+                   help="number of rounds (default 1)")
+    p.add_argument("--seed",         type=int, default=None)
+    args = p.parse_args()
+
+    if args.seed: random.seed(args.seed)
+
+    # Build sentence pool
+    if args.file:
+        try:
+            pool = [l.strip() for l in open(args.file) if l.strip()]
+        except FileNotFoundError:
+            print(f"typetest: file not found: {args.file}"); sys.exit(1)
+    else:
+        pool = BUILT_IN
+
+    cols = shutil.get_terminal_size().columns
+
+    all_wpms = []; all_accs = []
+
+    for rnd in range(args.rounds):
+        sentence = random.choice(pool)
+
+        # Optionally trim/extend to approximate word count
+        if args.words:
+            words = sentence.split()
+            while len(words) < args.words:
+                words += random.choice(pool).split()
+            sentence = " ".join(words[:args.words])
+
+        if args.rounds > 1:
+            print(f"\n{BOLD}Round {rnd+1}/{args.rounds}{RESET}")
+
+        print(f"\n{DIM}Type the following text and press Enter:{RESET}\n")
+        print(f"  {CYAN}{sentence}{RESET}\n")
+        print(f"{DIM}{'─'*min(cols-2,70)}{RESET}")
+
+        try:
+            t0    = time.monotonic()
+            typed = input("  ").rstrip("\n")
+            t1    = time.monotonic()
+        except (KeyboardInterrupt, EOFError):
+            print(f"\n{YELLOW}Cancelled.{RESET}"); sys.exit(0)
+
+        elapsed  = t1 - t0
+        word_cnt = len(typed.split())
+        wpm      = (word_cnt / elapsed * 60) if elapsed > 0 else 0
+
+        # Accuracy: character level
+        correct = sum(1 for a, b in zip(typed, sentence) if a == b)
+        total   = max(len(sentence), len(typed))
+        accuracy= correct / total * 100 if total else 100
+
+        # Show diff
+        print(f"\n  {colour_diff(typed, sentence)}")
+        print(f"\n{DIM}{'─'*min(cols-2,70)}{RESET}")
+
+        wpm_col = GREEN if wpm >= 60 else (YELLOW if wpm >= 40 else RED)
+        acc_col = GREEN if accuracy >= 95 else (YELLOW if accuracy >= 80 else RED)
+
+        print(f"\n  {BOLD}WPM:      {wpm_col}{wpm:.0f}{RESET}")
+        print(f"  {BOLD}Accuracy: {acc_col}{accuracy:.1f}%{RESET}  {DIM}({correct}/{total} chars){RESET}")
+        print(f"  {BOLD}Time:     {DIM}{elapsed:.1f}s{RESET}")
+
+        # Rating
+        if wpm >= 80 and accuracy >= 97:
+            rating = f"{GREEN}Excellent!{RESET}"
+        elif wpm >= 60 and accuracy >= 92:
+            rating = f"{GREEN}Good{RESET}"
+        elif wpm >= 40 and accuracy >= 85:
+            rating = f"{YELLOW}Average{RESET}"
+        else:
+            rating = f"{RED}Keep practising!{RESET}"
+        print(f"  {BOLD}Rating:   {rating}{RESET}\n")
+
+        all_wpms.append(wpm)
+        all_accs.append(accuracy)
+
+        if rnd < args.rounds - 1:
+            input(f"{DIM}  Press Enter for next round…{RESET}")
+
+    if args.rounds > 1:
+        avg_wpm = sum(all_wpms) / len(all_wpms)
+        avg_acc = sum(all_accs) / len(all_accs)
+        print(f"{BOLD}Overall: {CYAN}{avg_wpm:.0f} WPM{RESET}  "
+              f"{DIM}accuracy {avg_acc:.1f}%{RESET}\n")
+
+if __name__ == "__main__":
+    main()

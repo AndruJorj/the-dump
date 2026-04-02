@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""pixelclock — a tiny always-on-top digital clock window. Deps: tkinter (stdlib)."""
+import tkinter as tk
+import time, sys, argparse
+
+def parse_args():
+    p = argparse.ArgumentParser(description="pixelclock — tiny always-on-top clock")
+    p.add_argument("--fg",   default="#00ff88",  help="text colour (default: #00ff88)")
+    p.add_argument("--bg",   default="#111111",  help="background colour (default: #111111)")
+    p.add_argument("--size", default=28, type=int, help="font size (default: 28)")
+    p.add_argument("--fmt",  default="%H:%M:%S", help="time format (default: %%H:%%M:%%S)")
+    p.add_argument("--pos",  default="NE",       help="corner: NE NW SE SW or X+Y (default: NE)")
+    p.add_argument("--date", action="store_true", help="show date below time")
+    p.add_argument("--opacity", default=0.88, type=float, help="window opacity 0-1 (default: 0.88)")
+    return p.parse_args()
+
+def place_window(root, pos, w, h):
+    sw = root.winfo_screenwidth()
+    sh = root.winfo_screenheight()
+    margin = 10
+    pos = pos.upper()
+    coords = {
+        "NE": (sw - w - margin, margin),
+        "NW": (margin, margin),
+        "SE": (sw - w - margin, sh - h - 40),
+        "SW": (margin, sh - h - 40),
+    }
+    if pos in coords:
+        x, y = coords[pos]
+    elif "+" in pos:
+        parts = pos.split("+")
+        x, y = int(parts[0]), int(parts[1])
+    else:
+        x, y = sw - w - margin, margin
+    root.geometry(f"{w}x{h}+{x}+{y}")
+
+def main():
+    args = parse_args()
+    root = tk.Tk()
+    root.title("pixelclock")
+    root.overrideredirect(True)           # no title bar
+    root.attributes("-topmost", True)     # always on top
+    try:
+        root.attributes("-alpha", args.opacity)
+    except Exception:
+        pass
+    root.configure(bg=args.bg)
+    root.resizable(False, False)
+
+    font_main = ("Monospace", args.size, "bold")
+    font_date = ("Monospace", args.size // 3 + 6)
+
+    time_var = tk.StringVar()
+    date_var = tk.StringVar()
+
+    lbl = tk.Label(root, textvariable=time_var,
+                   fg=args.fg, bg=args.bg, font=font_main,
+                   padx=8, pady=4)
+    lbl.pack()
+
+    if args.date:
+        dlbl = tk.Label(root, textvariable=date_var,
+                        fg=args.fg, bg=args.bg, font=font_date,
+                        padx=8, pady=0)
+        dlbl.pack()
+
+    # Drag to move
+    _drag = {}
+    def on_press(e):  _drag["x"] = e.x; _drag["y"] = e.y
+    def on_drag(e):
+        root.geometry(f"+{root.winfo_x()+e.x-_drag['x']}+{root.winfo_y()+e.y-_drag['y']}")
+    def on_right(e):  root.destroy()
+
+    root.bind("<ButtonPress-1>",   on_press)
+    root.bind("<B1-Motion>",       on_drag)
+    root.bind("<ButtonPress-3>",   on_right)
+    root.bind("<Escape>",          lambda e: root.destroy())
+
+    def tick():
+        now = time.localtime()
+        time_var.set(time.strftime(args.fmt, now))
+        if args.date:
+            date_var.set(time.strftime("%a %d %b", now))
+        root.update_idletasks()
+        w = root.winfo_reqwidth()
+        h = root.winfo_reqheight()
+        place_window(root, args.pos, w, h)
+        root.after(500, tick)
+
+    tick()
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()

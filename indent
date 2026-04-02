@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""indent — detect or convert file indentation style (tabs vs spaces)."""
+import sys, os, re, argparse, shutil, collections
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"; CYAN="\033[36m"
+
+def detect(text):
+    """Analyse indentation. Returns dict with findings."""
+    lines = text.splitlines()
+    tab_lines   = 0
+    space_lines = 0
+    mixed_lines = 0
+    space_widths = collections.Counter()
+
+    for line in lines:
+        if not line or not line[0] in (' ', '\t'):
+            continue
+        leading = re.match(r'^([\t ]+)', line)
+        if not leading:
+            continue
+        chunk = leading.group(1)
+        has_tabs   = '\t' in chunk
+        has_spaces = ' ' in chunk
+
+        if has_tabs and has_spaces:
+            mixed_lines += 1
+        elif has_tabs:
+            tab_lines += 1
+        elif has_spaces:
+            space_lines += 1
+            # Count leading space width
+            n = len(chunk)
+            space_widths[n] += 1
+
+    # Guess common indent width from space-indented lines
+    # by finding the GCD of observed indentation levels
+    indent_width = None
+    if space_widths:
+        from math import gcd
+        from functools import reduce
+        widths = list(space_widths.keys())
+        g = reduce(gcd, widths)
+        if 1 < g <= 8:
+            indent_width = g
+        else:
+            # Fallback: most common width that's ≤8
+            common = [w for w, _ in space_widths.most_common() if 1 < w <= 8]
+            indent_width = common[0] if common else 4
+
+    return {
+        "tab_lines":    tab_lines,
+        "space_lines":  space_lines,
+        "mixed_lines":  mixed_lines,
+        "indent_width": indent_width,
+        "total_lines":  len(lines),
+    }
+
+def detect_style(info):
+    t = info["tab_lines"]; s = info["space_lines"]
+    if t == 0 and s == 0: return "none"
+    if t > s * 3:         return "tabs"
+    if s > t * 3:         return "spaces"
+    return "mixed"
+
+def convert_to_spaces(text, tab_size):
+    lines = []
+    for line in text.splitlines(keepends=True):
+        # Expand tabs only in leading whitespace
+        m = re.match(r'^(\t+)(.*)', line, re.DOTALL)
+        if m:
+            tabs    = len(m.group(1))
+            rest    = m.group(2)
+            line    = ' ' * (tabs * tab_size) + rest
+        lines.append(line)
+    return ''.join(lines)
+
+def convert_to_tabs(text, space_size):
+    lines = []
+    for line in text.splitlines(keepends=True):
+        m = re.match(r'^( +)(.*)', line, re.DOTALL)
+        if m:
+            spaces  = len(m.group(1))
+            rest    = m.group(2)
+            tabs, rem = divmod(spaces, space_size)
+            line    = '\t' * tabs + ' ' * rem + rest
+        lines.append(line)
+    return ''.join(lines)
+
+def process_file(path, args):
+    try:
+        text = open(path, errors='replace').read()
+    except FileNotFoundError:
+        print(f"indent: file not found: {path}", file=sys.stderr); return False
+    except PermissionError:
+        print(f"indent: permission denied: {path}", file=sys.stderr); return False
+
+    info  = detect(text)
+    style = detect_style(info)
+
+    if args.subcommand == "detect":
+        col = {"tabs": CYAN, "spaces": GREEN, "mixed": YELLOW, "none": DIM}[style]
+        w   = info["indent_width"]
+        width_str = f"  width={w}" if w else ""
+        print(f"{col}{BOLD}{style:<8}{RESET}  "
+              f"{DIM}tabs={info['tab_lines']}  spaces={info['space_lines']}  "
+              f"mixed={info['mixed_lines']}{width_str}{RESET}  "
+              f"{path}")
+        return True
+
+    # Convert
+    to = args.to
+    if to == "spaces":
+        width = args.width or info["indent_width"] or 4
+        result = convert_to_spaces(text, width)
+        action = f"→ spaces (width={width})"
+    else:
+        width = args.width or info["indent_width"] or 4
+        result = convert_to_tabs(text, width)
+        action = f"→ tabs"
+
+    if result == text:
+        print(f"{DIM}{path}: already in correct style, no changes.{RESET}")
+        return True
+
+    if args.dry_run:
+        changed = sum(1 for a, b in zip(text.splitlines(), result.splitlines()) if a != b)
+        print(f"{YELLOW}dry-run{RESET}  {path}  {action}  {DIM}{changed} lines would change{RESET}")
+        return True
+
+    if args.in_place or path != "-":
+        with open(path, 'w') as f:
+            f.write(result)
+        changed = sum(1 for a, b in zip(text.splitlines(), result.splitlines()) if a != b)
+        print(f"{GREEN}✔{RESET}  {path}  {action}  {DIM}{changed} lines changed{RESET}")
+    else:
+        sys.stdout.write(result)
+    return True
+
+def main():
+    p = argparse.ArgumentParser(description="indent — detect or convert indentation style")
+    sub = p.add_subparsers(dest="subcommand")
+
+    d = sub.add_parser("detect", help="Detect indentation style (default)")
+    d.add_argument("files", nargs="*", default=["-"])
+
+    c = sub.add_parser("convert", help="Convert indentation style")
+    c.add_argument("files",        nargs="*", default=["-"])
+    c.add_argument("--to",         required=True, choices=["tabs","spaces"], help="target style")
+    c.add_argument("--width","-w", type=int, default=None, help="indent width (auto-detect if omitted)")
+    c.add_argument("--in-place","-i", action="store_true", help="modify files in place")
+    c.add_argument("--dry-run",    action="store_true",    help="show what would change")
+
+    args = p.parse_args()
+    if not args.subcommand:
+        args.subcommand = "detect"
+        args.files = sys.argv[1:] if len(sys.argv) > 1 else ["-"]
+        if not args.files:
+            p.print_help(); sys.exit(0)
+
+    files = getattr(args, "files", ["-"])
+    if not files: files = ["-"]
+
+    ok = True
+    for path in files:
+        if path == "-":
+            text  = sys.stdin.read()
+            info  = detect(text)
+            style = detect_style(info)
+            if args.subcommand == "detect":
+                col = {"tabs": CYAN, "spaces": GREEN, "mixed": YELLOW, "none": DIM}[style]
+                print(f"{col}{BOLD}{style}{RESET}  "
+                      f"{DIM}tabs={info['tab_lines']}  "
+                      f"spaces={info['space_lines']}{RESET}")
+            else:
+                to    = args.to
+                width = args.width or info["indent_width"] or 4
+                result = (convert_to_spaces(text, width) if to == "spaces"
+                          else convert_to_tabs(text, width))
+                sys.stdout.write(result)
+        else:
+            ok = process_file(path, args) and ok
+    sys.exit(0 if ok else 1)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# darkmode — toggle system-wide dark/light mode.
+# Supports: GNOME (gsettings), KDE Plasma (plasma-theme/lookandfeeltool),
+#           XFCE (xfconf), and macOS (osascript) for portability.
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"; CYAN="\033[36m"
+
+STATE_FILE="${XDG_RUNTIME_DIR:-$HOME/.local/run}/darkmode.state"
+mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null
+
+usage() {
+    cat <<EOF
+darkmode — toggle system dark/light mode
+
+Usage:
+  darkmode           Toggle between dark and light
+  darkmode on        Force dark mode
+  darkmode off       Force light mode
+  darkmode status    Show current mode
+  darkmode --help    This help
+
+Supports: GNOME, KDE Plasma, XFCE, macOS.
+EOF
+    exit 0
+}
+
+# ── Detect desktop environment ────────────────────────────────────────────────
+detect_de() {
+    if [[ -n "$GNOME_DESKTOP_SESSION_ID" ]] || \
+       [[ "$XDG_CURRENT_DESKTOP" == *GNOME* ]] || \
+       command -v gsettings &>/dev/null && gsettings get org.gnome.desktop.interface color-scheme &>/dev/null 2>&1; then
+        echo "gnome"; return
+    fi
+    if [[ "$XDG_CURRENT_DESKTOP" == *KDE* ]] || command -v lookandfeeltool &>/dev/null; then
+        echo "kde"; return
+    fi
+    if [[ "$XDG_CURRENT_DESKTOP" == *XFCE* ]] || command -v xfconf-query &>/dev/null; then
+        echo "xfce"; return
+    fi
+    if [[ "$(uname)" == "Darwin" ]]; then
+        echo "macos"; return
+    fi
+    echo "unknown"
+}
+
+# ── GNOME ────────────────────────────────────────────────────────────────────
+gnome_get() {
+    local scheme; scheme=$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null)
+    [[ "$scheme" == *dark* ]] && echo "dark" || echo "light"
+}
+
+gnome_set() {
+    if [[ "$1" == "dark" ]]; then
+        gsettings set org.gnome.desktop.interface color-scheme prefer-dark 2>/dev/null
+        gsettings set org.gnome.desktop.interface gtk-theme 'Adwaita-dark' 2>/dev/null || \
+        gsettings set org.gnome.desktop.interface gtk-theme 'Yaru-dark' 2>/dev/null || true
+    else
+        gsettings set org.gnome.desktop.interface color-scheme prefer-light 2>/dev/null
+        gsettings set org.gnome.desktop.interface gtk-theme 'Adwaita' 2>/dev/null || \
+        gsettings set org.gnome.desktop.interface gtk-theme 'Yaru' 2>/dev/null || true
+    fi
+}
+
+# ── KDE ──────────────────────────────────────────────────────────────────────
+kde_get() {
+    local cfg="$HOME/.config/kdeglobals"
+    if grep -q "ColorScheme=.*[Dd]ark" "$cfg" 2>/dev/null; then
+        echo "dark"
+    else
+        echo "light"
+    fi
+}
+
+kde_set() {
+    if [[ "$1" == "dark" ]]; then
+        lookandfeeltool --apply org.kde.breezedark.desktop 2>/dev/null || \
+        plasma-apply-colorscheme BreezeDark 2>/dev/null || true
+    else
+        lookandfeeltool --apply org.kde.breeze.desktop 2>/dev/null || \
+        plasma-apply-colorscheme BreezeLight 2>/dev/null || true
+    fi
+}
+
+# ── XFCE ────────────────────────────────────────────────────────────────────
+xfce_get() {
+    local theme; theme=$(xfconf-query -c xsettings -p /Net/ThemeName 2>/dev/null)
+    [[ "$theme" == *dark* || "$theme" == *Dark* ]] && echo "dark" || echo "light"
+}
+
+xfce_set() {
+    if [[ "$1" == "dark" ]]; then
+        xfconf-query -c xsettings -p /Net/ThemeName -s "Adwaita-dark" 2>/dev/null || true
+    else
+        xfconf-query -c xsettings -p /Net/ThemeName -s "Adwaita" 2>/dev/null || true
+    fi
+}
+
+# ── macOS ────────────────────────────────────────────────────────────────────
+macos_get() {
+    local mode; mode=$(defaults read -g AppleInterfaceStyle 2>/dev/null)
+    [[ "$mode" == "Dark" ]] && echo "dark" || echo "light"
+}
+
+macos_set() {
+    if [[ "$1" == "dark" ]]; then
+        osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true' 2>/dev/null
+    else
+        osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to false' 2>/dev/null
+    fi
+}
+
+# ── Main ────────────────────────────────────────────────────────────────────
+CMD="${1:-toggle}"
+[[ "$CMD" == "--help" || "$CMD" == "-h" ]] && usage
+
+DE=$(detect_de)
+
+get_mode() {
+    case "$DE" in
+        gnome) gnome_get ;;
+        kde)   kde_get   ;;
+        xfce)  xfce_get  ;;
+        macos) macos_get ;;
+        *)
+            # Fallback: check state file
+            [[ -f "$STATE_FILE" ]] && cat "$STATE_FILE" || echo "light"
+            ;;
+    esac
+}
+
+set_mode() {
+    local mode="$1"
+    case "$DE" in
+        gnome) gnome_set "$mode" ;;
+        kde)   kde_set   "$mode" ;;
+        xfce)  xfce_set  "$mode" ;;
+        macos) macos_set "$mode" ;;
+        *)
+            echo -e "${YELLOW}darkmode: unsupported DE '${DE}'.${RESET}"
+            echo -e "${DIM}Supported: GNOME, KDE, XFCE, macOS.${RESET}"
+            echo "$mode" > "$STATE_FILE"
+            ;;
+    esac
+    echo "$mode" > "$STATE_FILE"
+}
+
+current=$(get_mode)
+
+case "$CMD" in
+    status)
+        col="$YELLOW"; icon="☀"
+        [[ "$current" == "dark" ]] && col="$CYAN" && icon="🌙"
+        echo -e "${col}${BOLD}${icon}  ${current} mode${RESET}  ${DIM}(${DE})${RESET}"
+        ;;
+    on|dark)
+        set_mode "dark"
+        echo -e "${CYAN}${BOLD}🌙  Dark mode on${RESET}  ${DIM}(${DE})${RESET}"
+        ;;
+    off|light)
+        set_mode "light"
+        echo -e "${YELLOW}${BOLD}☀  Light mode on${RESET}  ${DIM}(${DE})${RESET}"
+        ;;
+    toggle)
+        new_mode="light"
+        [[ "$current" == "light" ]] && new_mode="dark"
+        set_mode "$new_mode"
+        if [[ "$new_mode" == "dark" ]]; then
+            echo -e "${CYAN}${BOLD}🌙  Switched to dark mode${RESET}"
+        else
+            echo -e "${YELLOW}${BOLD}☀  Switched to light mode${RESET}"
+        fi
+        ;;
+    *)
+        echo "darkmode: unknown command '$CMD'. Try --help." >&2; exit 1 ;;
+esac

@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# find-recent — find files modified in the last N minutes/hours/days.
+# A human-readable wrapper around `find -mmin` / `-mtime`.
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; YELLOW="\033[33m"; CYAN="\033[36m"
+
+usage() {
+    cat <<EOF
+find-recent — find recently modified files
+
+Usage:
+  find-recent <duration> [PATH] [OPTIONS]
+
+Duration:
+  30s   30 seconds       5m   5 minutes
+  2h    2 hours          7d   7 days
+
+Options:
+  --type f|d|l     File type: f=file d=dir l=symlink (default: f)
+  --name GLOB      File name pattern (e.g. '*.log')
+  --size +1MB      Size filter (passed to find: +1M -500k etc.)
+  --sort           Sort by modification time (newest first)
+  --long,-l        Show long listing (like ls -l)
+  --exec CMD       Run CMD on each file ({} replaced)
+  --exclude DIR    Exclude directory name (repeatable)
+  --count          Print only a count of matching files
+  -h, --help       This help
+
+Examples:
+  find-recent 1h
+  find-recent 30m /var/log --name '*.log'
+  find-recent 7d . --name '*.py' --sort
+  find-recent 5m --long
+  find-recent 2h --exec 'echo Found: {}'
+EOF
+    exit 0
+}
+
+# ── Parse duration ────────────────────────────────────────────────────────────
+parse_duration_mmin() {
+    local s="${1,,}"
+    local n="${s//[^0-9]/}"
+    local u="${s//[0-9]/}"
+    [[ -z "$n" ]] && n=1
+    case "$u" in
+        s|sec)  echo "$((n / 60 + 1))" ;;     # round up to minutes
+        m|min)  echo "$n" ;;
+        h|hr)   echo "$((n * 60))" ;;
+        d|day)  echo "$((n * 1440))" ;;
+        w|wk)   echo "$((n * 10080))" ;;
+        *)      echo "$n" ;;                   # assume minutes
+    esac
+}
+
+# ── Defaults ──────────────────────────────────────────────────────────────────
+DURATION=""; SEARCH_PATH="."; FTYPE="f"; FNAME=""; FSIZE=""
+SORT=0; LONG=0; EXEC_CMD=""; EXCLUDES=(); COUNT=0
+
+# ── Argument parsing ──────────────────────────────────────────────────────────
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) usage ;;
+        --type)    FTYPE="$2";   shift 2 ;;
+        --name)    FNAME="$2";   shift 2 ;;
+        --size)    FSIZE="$2";   shift 2 ;;
+        --sort)    SORT=1;       shift ;;
+        --long|-l) LONG=1;       shift ;;
+        --exec)    EXEC_CMD="$2";shift 2 ;;
+        --exclude) EXCLUDES+=("$2"); shift 2 ;;
+        --count)   COUNT=1;      shift ;;
+        -*)        echo "find-recent: unknown option '$1'. Try --help." >&2; exit 1 ;;
+        *)
+            if [[ -z "$DURATION" ]]; then
+                DURATION="$1"
+            elif [[ -d "$1" ]]; then
+                SEARCH_PATH="$1"
+            fi
+            shift ;;
+    esac
+done
+
+if [[ -z "$DURATION" ]]; then
+    echo "find-recent: duration required (e.g. 1h, 30m, 7d). Try --help." >&2
+    exit 1
+fi
+
+MMIN=$(parse_duration_mmin "$DURATION")
+
+# ── Build find command ────────────────────────────────────────────────────────
+FIND_ARGS=("$SEARCH_PATH")
+
+# Exclude dirs
+for ex in "${EXCLUDES[@]}" .git node_modules __pycache__; do
+    FIND_ARGS+=(-not -path "*/${ex}/*")
+done
+
+FIND_ARGS+=(-type "$FTYPE")
+FIND_ARGS+=(-mmin "-${MMIN}")
+
+[[ -n "$FNAME" ]] && FIND_ARGS+=(-name "$FNAME")
+[[ -n "$FSIZE" ]] && FIND_ARGS+=(-size "$FSIZE")
+
+FIND_ARGS+=(-print)
+
+# ── Execute ───────────────────────────────────────────────────────────────────
+mapfile -t FILES < <(find "${FIND_ARGS[@]}" 2>/dev/null)
+
+if [[ $COUNT -eq 1 ]]; then
+    echo "${#FILES[@]}"
+    exit 0
+fi
+
+if [[ ${#FILES[@]} -eq 0 ]]; then
+    echo -e "${YELLOW}find-recent: no files modified in the last ${DURATION}.${RESET}" >&2
+    exit 0
+fi
+
+# Sort by mtime if requested
+if [[ $SORT -eq 1 ]]; then
+    mapfile -t FILES < <(
+        for f in "${FILES[@]}"; do
+            printf '%s\t%s\n' "$(stat -c %Y "$f" 2>/dev/null || echo 0)" "$f"
+        done | sort -rn | cut -f2-
+    )
+fi
+
+# Display
+now=$(date +%s)
+
+for f in "${FILES[@]}"; do
+    if [[ $LONG -eq 1 ]]; then
+        ls -lah --color=auto "$f" 2>/dev/null
+    elif [[ -n "$EXEC_CMD" ]]; then
+        eval "${EXEC_CMD//\{\}/$f}"
+    else
+        mtime=$(stat -c %Y "$f" 2>/dev/null || echo 0)
+        age=$(( now - mtime ))
+        if   [[ $age -lt 60 ]];    then age_str="${age}s ago"
+        elif [[ $age -lt 3600 ]];  then age_str="$(( age/60 ))m ago"
+        elif [[ $age -lt 86400 ]]; then age_str="$(( age/3600 ))h ago"
+        else                            age_str="$(( age/86400 ))d ago"
+        fi
+        size=$(stat -c %s "$f" 2>/dev/null || echo 0)
+        size_h=$(numfmt --to=iec "$size" 2>/dev/null || echo "${size}B")
+        printf "${CYAN}%-8s${RESET}  ${DIM}%6s${RESET}  %s\n" "$age_str" "$size_h" "$f"
+    fi
+done
+
+echo -e "\n${DIM}${#FILES[@]} file(s) modified in the last ${DURATION}${RESET}"

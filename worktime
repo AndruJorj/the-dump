@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""worktime — simple time tracker. start, stop, and report."""
+import sys, os, json, time, datetime, argparse
+
+RESET="\033[0m"; BOLD="\033[1m"; DIM="\033[2m"
+GREEN="\033[32m"; RED="\033[31m"; YELLOW="\033[33m"; CYAN="\033[36m"
+
+DATA_FILE = os.environ.get("WORKTIME_FILE", os.path.expanduser("~/.worktime.json"))
+
+def load():
+    try:
+        with open(DATA_FILE) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"sessions": [], "current": None}
+    except json.JSONDecodeError:
+        print(f"worktime: corrupt data file {DATA_FILE}", file=sys.stderr)
+        return {"sessions": [], "current": None}
+
+def save(data):
+    os.makedirs(os.path.dirname(DATA_FILE) or ".", exist_ok=True)
+    with open(DATA_FILE, "w") as f:
+        json.dump(data, f, indent=2)
+
+def fmt_dur(seconds):
+    h, r = divmod(int(seconds), 3600)
+    m, s = divmod(r, 60)
+    if h: return f"{h}h {m:02d}m"
+    if m: return f"{m}m {s:02d}s"
+    return f"{s}s"
+
+def fmt_time(ts):
+    return datetime.datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+
+def fmt_date(ts):
+    return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+
+def week_start(offset=0):
+    today = datetime.date.today() - datetime.timedelta(weeks=offset)
+    wd    = today.weekday()
+    return today - datetime.timedelta(days=wd)
+
+def main():
+    p = argparse.ArgumentParser(description="worktime — simple time tracker")
+    sub = p.add_subparsers(dest="cmd")
+
+    # start
+    st = sub.add_parser("start", help="Start a session")
+    st.add_argument("task", nargs="*", default=["work"], help="task description")
+
+    # stop
+    sub.add_parser("stop",   help="Stop current session")
+    sub.add_parser("cancel", help="Cancel current session without saving")
+
+    # status
+    sub.add_parser("status", help="Show current session status")
+
+    # report
+    rep = sub.add_parser("report", help="Show time report")
+    rep.add_argument("--week",  action="store_true", help="show this week")
+    rep.add_argument("--month", action="store_true", help="show this month")
+    rep.add_argument("--all",   action="store_true", help="show all time")
+    rep.add_argument("--json",  action="store_true")
+
+    # delete / clear
+    sub.add_parser("clear", help="Delete all saved sessions")
+
+    args = p.parse_args()
+    if not args.cmd:
+        # Default: show status
+        args.cmd = "status"
+
+    data = load()
+
+    # ── start ─────────────────────────────────────────────────────────────────
+    if args.cmd == "start":
+        if data["current"]:
+            existing = data["current"]
+            elapsed  = time.time() - existing["start"]
+            print(f"{YELLOW}⚠  Already tracking '{existing['task']}' "
+                  f"({fmt_dur(elapsed)}). Stop it first.{RESET}")
+            sys.exit(1)
+        task = " ".join(args.task) or "work"
+        data["current"] = {"task": task, "start": time.time()}
+        save(data)
+        now = fmt_time(data["current"]["start"])
+        print(f"{GREEN}▶  Started{RESET}  {BOLD}{task}{RESET}  {DIM}at {now}{RESET}")
+
+    # ── stop ──────────────────────────────────────────────────────────────────
+    elif args.cmd == "stop":
+        if not data["current"]:
+            print(f"{YELLOW}worktime: no active session.{RESET}"); sys.exit(1)
+        cur     = data["current"]
+        elapsed = time.time() - cur["start"]
+        session = {
+            "task":     cur["task"],
+            "start":    cur["start"],
+            "end":      time.time(),
+            "duration": elapsed,
+            "date":     fmt_date(cur["start"]),
+        }
+        data["sessions"].append(session)
+        data["current"] = None
+        save(data)
+        print(f"{RED}■  Stopped{RESET}  {BOLD}{cur['task']}{RESET}  "
+              f"{DIM}duration: {fmt_dur(elapsed)}{RESET}")
+
+    # ── cancel ────────────────────────────────────────────────────────────────
+    elif args.cmd == "cancel":
+        if not data["current"]:
+            print(f"{YELLOW}worktime: no active session.{RESET}"); sys.exit(1)
+        task = data["current"]["task"]
+        data["current"] = None
+        save(data)
+        print(f"{DIM}Cancelled session: {task}{RESET}")
+
+    # ── status ────────────────────────────────────────────────────────────────
+    elif args.cmd == "status":
+        if data["current"]:
+            cur     = data["current"]
+            elapsed = time.time() - cur["start"]
+            bar_w   = 20
+            # Pulse based on elapsed minutes
+            mins  = elapsed / 60
+            pulse = "█" * min(int(mins / 5), bar_w) + "░" * max(bar_w - int(mins/5), 0)
+            print(f"\n{GREEN}▶  {BOLD}{cur['task']}{RESET}  "
+                  f"{GREEN}{fmt_dur(elapsed)}{RESET}  "
+                  f"{DIM}started {fmt_time(cur['start'])}{RESET}")
+            print(f"  {DIM}{pulse[:bar_w]}{RESET}\n")
+        else:
+            print(f"{DIM}No active session. Use 'worktime start <task>'{RESET}")
+
+    # ── report ────────────────────────────────────────────────────────────────
+    elif args.cmd == "report":
+        sessions = data["sessions"]
+        now      = time.time()
+        today    = datetime.date.today()
+
+        # Filter by date range
+        if args.week:
+            ws = week_start()
+            start_ts = datetime.datetime.combine(ws, datetime.time.min).timestamp()
+            sessions = [s for s in sessions if s["start"] >= start_ts]
+            period   = f"this week ({ws})"
+        elif args.month:
+            m_start = today.replace(day=1)
+            start_ts = datetime.datetime.combine(m_start, datetime.time.min).timestamp()
+            sessions = [s for s in sessions if s["start"] >= start_ts]
+            period   = f"this month ({today.strftime('%B %Y')})"
+        elif not args.all:
+            today_ts = datetime.datetime.combine(today, datetime.time.min).timestamp()
+            sessions = [s for s in sessions if s["start"] >= today_ts]
+            period   = "today"
+        else:
+            period = "all time"
+
+        if args.json:
+            print(json.dumps({
+                "period": period,
+                "sessions": sessions,
+                "total_seconds": sum(s["duration"] for s in sessions),
+            }, indent=2)); return
+
+        print(f"\n{BOLD}worktime report{RESET}  {DIM}{period}{RESET}\n")
+
+        if not sessions:
+            print(f"  {DIM}No sessions recorded.{RESET}\n"); return
+
+        # Group by date
+        from collections import defaultdict
+        by_date = defaultdict(list)
+        for s in sessions:
+            by_date[s.get("date", fmt_date(s["start"]))].append(s)
+
+        total = 0
+        for date in sorted(by_date.keys(), reverse=True):
+            day_sessions = by_date[date]
+            day_total    = sum(s["duration"] for s in day_sessions)
+            total       += day_total
+            print(f"  {BOLD}{CYAN}{date}{RESET}  {DIM}{fmt_dur(day_total)}{RESET}")
+            for s in day_sessions:
+                start = fmt_time(s["start"])
+                end   = fmt_time(s["end"]) if "end" in s else "?"
+                print(f"    {DIM}{start}–{end}{RESET}  {s['task']}  "
+                      f"{YELLOW}{fmt_dur(s['duration'])}{RESET}")
+            print()
+
+        print(f"  {DIM}{'─'*35}{RESET}")
+        print(f"  {BOLD}Total: {GREEN}{fmt_dur(total)}{RESET}  "
+              f"{DIM}({len(sessions)} session(s)){RESET}\n")
+
+        # Add current session if running
+        if data["current"]:
+            cur = data["current"]
+            el  = time.time() - cur["start"]
+            print(f"  {GREEN}▶  Running now: {BOLD}{cur['task']}{RESET}  "
+                  f"{DIM}({fmt_dur(el)}){RESET}\n")
+
+    # ── clear ────────────────────────────────────────────────────────────────
+    elif args.cmd == "clear":
+        n = len(data["sessions"])
+        confirm = input(f"Delete {n} session(s) in {DATA_FILE}? [y/N] ")
+        if confirm.lower() == "y":
+            data["sessions"] = []; data["current"] = None
+            save(data); print(f"{GREEN}Cleared.{RESET}")
+        else:
+            print("Aborted.")
+
+if __name__ == "__main__":
+    main()
